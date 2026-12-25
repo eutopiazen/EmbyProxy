@@ -885,3 +885,19 @@ func TestAdminIndexLogStreamSafeguards(t *testing.T) {
 		t.Fatalf("stopLogRealtime() must not abort user-initiated log loads:\n%s", stopBlock)
 	}
 }
+
+func TestStatusCheckClientMatchesMainListenerTLS(t *testing.T) {
+	plain := &Handler{cfg: config.Config{Port: 8787}}
+	if scheme, client := plain.statusCheckClient(); scheme != "http" || client.Transport != nil {
+		t.Fatalf("plain listener probe = %q, transport=%v; want http, default transport", scheme, client.Transport)
+	}
+	tlsHandler := &Handler{cfg: config.Config{Port: 9090, TLSCertFile: "/opt/embyproxy/tls/fullchain.pem"}}
+	scheme, client := tlsHandler.statusCheckClient()
+	if scheme != "https" {
+		t.Fatalf("TLS listener probe scheme = %q, want https", scheme)
+	}
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok || transport.TLSClientConfig == nil || !transport.TLSClientConfig.InsecureSkipVerify {
+		t.Fatalf("TLS listener probe transport = %#v, want loopback TLS transport", client.Transport)
+	}
+}

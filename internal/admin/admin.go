@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -1138,7 +1139,7 @@ func (h *Handler) checkStatus(ctx context.Context, uid string, body map[string]a
 			names = append(names, node.Name)
 		}
 	}
-	client := &http.Client{}
+	scheme, client := h.statusCheckClient()
 	results := []map[string]any{}
 	for _, name := range names {
 		nm := validators.NormalizeName(name)
@@ -1155,7 +1156,7 @@ func (h *Handler) checkStatus(ctx context.Context, uid string, body map[string]a
 		if node.Secret != "" {
 			proxyPath += "/" + urlPathEscape(node.Secret)
 		}
-		checked := fmt.Sprintf("http://127.0.0.1:%d%s/emby/System/Info/Public", h.cfg.Port, proxyPath)
+		checked := fmt.Sprintf("%s://127.0.0.1:%d%s/emby/System/Info/Public", scheme, h.cfg.Port, proxyPath)
 		started := time.Now()
 		checkCtx, cancel := context.WithTimeout(ctx, statusCheckTimeout(len(storage.SplitTargets(node.Target))))
 		req, _ := http.NewRequestWithContext(checkCtx, http.MethodGet, checked, nil)
@@ -1172,6 +1173,21 @@ func (h *Handler) checkStatus(ctx context.Context, uid string, body map[string]a
 		results = append(results, map[string]any{"name": nm, "target": checked, "checked": checked, "status": res.StatusCode, "ms": ms})
 	}
 	return map[string]any{"ok": true, "results": results}
+}
+
+// statusCheckClient chooses the loopback probe scheme matching how the main
+// server is listening. When the main server has TLS configured, a plain HTTP
+// probe would be rejected with 400 by the HTTPS listener.
+func (h *Handler) statusCheckClient() (string, *http.Client) {
+	if strings.TrimSpace(h.cfg.TLSCertFile) != "" {
+		return "https", &http.Client{Transport: &http.Transport{
+			// Loopback self-probe to 127.0.0.1; the certificate is for the
+			// public domain name, so hostname verification does not apply here.
+			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, //nolint:gosec
+			ForceAttemptHTTP2: true,
+		}}
+	}
+	return "http", &http.Client{}
 }
 
 func statusCheckTimeout(targetCount int) time.Duration {
