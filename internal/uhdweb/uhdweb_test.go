@@ -343,12 +343,27 @@ func TestAccessTokenGate(t *testing.T) {
 	if loc := rec.Header().Get("Location"); loc != "/stream?x=1" {
 		t.Fatalf("gate redirect Location = %q, want /stream?x=1", loc)
 	}
-	cookies := rec.Result().Cookies()
-	if len(cookies) != 1 || cookies[0].Name != gateCookieName || cookies[0].Value == "" {
-		t.Fatalf("gate cookies = %v", cookies)
+	allCookies := rec.Result().Cookies()
+	if len(allCookies) != 2 {
+		t.Fatalf("gate cookies = %v, want gate + entry", allCookies)
 	}
-	if !cookies[0].HttpOnly || !cookies[0].Secure || cookies[0].Path != "/" || cookies[0].SameSite != http.SameSiteLaxMode {
-		t.Fatalf("gate cookie attrs = %+v", cookies[0])
+	var gateCookie, entryCookie *http.Cookie
+	for _, c := range allCookies {
+		switch c.Name {
+		case gateCookieName:
+			gateCookie = c
+		case entryCookieName:
+			entryCookie = c
+		}
+	}
+	if gateCookie == nil || gateCookie.Value == "" || entryCookie == nil || entryCookie.Value == "" {
+		t.Fatalf("gate cookies = %v", allCookies)
+	}
+	if !gateCookie.HttpOnly || !gateCookie.Secure || gateCookie.Path != "/" || gateCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("gate cookie attrs = %+v", gateCookie)
+	}
+	if entryCookie.MaxAge != entryCookieAge {
+		t.Fatalf("entry cookie MaxAge = %d, want %d", entryCookie.MaxAge, entryCookieAge)
 	}
 	if upstreamHits != 0 {
 		t.Fatalf("gate redirect should not hit upstream, hits = %d", upstreamHits)
@@ -356,7 +371,7 @@ func TestAccessTokenGate(t *testing.T) {
 
 	// 3. cookie allows normal root-absolute requests
 	req := httptest.NewRequest(http.MethodGet, "https://uhd.test/stream", nil)
-	req.AddCookie(cookies[0])
+	req.AddCookie(gateCookie)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || rec.Body.String() != "upstream-ok" || lastPath != "/stream" {
@@ -405,7 +420,7 @@ func TestAccessTokenGate(t *testing.T) {
 	// 8. token path with an existing cookie still redirects (never proxies the token path)
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "https://uhd.test/"+token+"/stream", nil)
-	req.AddCookie(cookies[0])
+	req.AddCookie(gateCookie)
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/stream" {
 		t.Fatalf("authorized token path status=%d location=%q", rec.Code, rec.Header().Get("Location"))
@@ -415,7 +430,7 @@ func TestAccessTokenGate(t *testing.T) {
 	// same-origin reloads/navigation remain allowed.
 	navReq := func(site string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, "https://uhd.test/", nil)
-		req.AddCookie(cookies[0])
+		req.AddCookie(gateCookie)
 		req.Header.Set("Accept", "text/html")
 		req.Header.Set("Sec-Fetch-Mode", "navigate")
 		req.Header.Set("Sec-Fetch-Dest", "document")
@@ -437,6 +452,41 @@ func TestAccessTokenGate(t *testing.T) {
 	}
 	if rec := navReq(""); rec.Code != http.StatusOK {
 		t.Fatalf("old browser navigation with cookie status = %d, want 200", rec.Code)
+	}
+
+	// 10. the redirect right after token entry is allowed once via the
+	// single-use entry cookie and clears it; the next direct navigation fails.
+	req = httptest.NewRequest(http.MethodGet, "https://uhd.test/stream", nil)
+	req.AddCookie(gateCookie)
+	req.AddCookie(entryCookie)
+	req.Header.Set("Accept", "text/html")
+	req.Header.Set("Sec-Fetch-Mode", "navigate")
+	req.Header.Set("Sec-Fetch-Dest", "document")
+	req.Header.Set("Sec-Fetch-Site", "none")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("post-entry navigation status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	cleared := false
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == entryCookieName && c.MaxAge < 0 {
+			cleared = true
+		}
+	}
+	if !cleared {
+		t.Fatalf("post-entry navigation did not clear entry cookie: %v", rec.Result().Cookies())
+	}
+	req = httptest.NewRequest(http.MethodGet, "https://uhd.test/", nil)
+	req.AddCookie(gateCookie)
+	req.Header.Set("Accept", "text/html")
+	req.Header.Set("Sec-Fetch-Mode", "navigate")
+	req.Header.Set("Sec-Fetch-Dest", "document")
+	req.Header.Set("Sec-Fetch-Site", "none")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("navigation after entry pass consumed status = %d, want 403", rec.Code)
 	}
 }
 

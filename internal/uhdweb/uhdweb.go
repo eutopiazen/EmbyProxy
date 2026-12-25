@@ -48,6 +48,8 @@ const (
 
 	gateCookieName   = "uhd_gate"
 	gateCookieMaxAge = 90 * 24 * 60 * 60
+	entryCookieName  = "uhd_entry"
+	entryCookieAge   = 60
 	gateHeaderName   = "X-UHD-Token"
 	gateRedirectPath = "/stream"
 )
@@ -67,15 +69,16 @@ type routeInfo struct {
 }
 
 type handler struct {
-	cfg             config.UHDProxyConfig
-	log             *logging.Logger
-	hosts           map[string]struct{}
-	suffixes        []string
-	upstream        *url.URL
-	upstreamOrigin  string
-	accessToken     string
-	gateCookieValue string
-	proxy           *httputil.ReverseProxy
+	cfg              config.UHDProxyConfig
+	log              *logging.Logger
+	hosts            map[string]struct{}
+	suffixes         []string
+	upstream         *url.URL
+	upstreamOrigin   string
+	accessToken      string
+	gateCookieValue  string
+	entryCookieValue string
+	proxy            *httputil.ReverseProxy
 }
 
 // Server is the standalone HTTP(S) server hosting the UHDNow web proxy.
@@ -178,24 +181,25 @@ func newHandler(cfg config.UHDProxyConfig, log *logging.Logger, transport http.R
 
 	accessToken := strings.TrimSpace(cfg.AccessToken)
 	gateCookieValue := ""
+	entryCookieValue := ""
 	if accessToken != "" {
 		if !accessTokenRE.MatchString(accessToken) {
 			return nil, errors.New("UHD_PROXY_ACCESS_TOKEN must be 16-128 characters of [A-Za-z0-9_-]")
 		}
-		mac := hmac.New(sha256.New, []byte(accessToken))
-		_, _ = mac.Write([]byte("uhd-gate-v1"))
-		gateCookieValue = base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+		gateCookieValue = deriveCookieValue(accessToken, "uhd-gate-v1")
+		entryCookieValue = deriveCookieValue(accessToken, "uhd-entry-v1")
 	}
 
 	h := &handler{
-		cfg:             cfg,
-		log:             log,
-		hosts:           hosts,
-		suffixes:        suffixes,
-		upstream:        upstream,
-		upstreamOrigin:  upstream.Scheme + "://" + strings.ToLower(upstream.Host),
-		accessToken:     accessToken,
-		gateCookieValue: gateCookieValue,
+		cfg:              cfg,
+		log:              log,
+		hosts:            hosts,
+		suffixes:         suffixes,
+		upstream:         upstream,
+		upstreamOrigin:   upstream.Scheme + "://" + strings.ToLower(upstream.Host),
+		accessToken:      accessToken,
+		gateCookieValue:  gateCookieValue,
+		entryCookieValue: entryCookieValue,
 	}
 	h.proxy = &httputil.ReverseProxy{
 		Rewrite:        h.rewrite,
@@ -237,6 +241,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// and strip the token prefix by redirecting to the remaining path.
 		if rest, ok := h.gatePath(r.URL.Path); ok {
 			h.setGateCookie(w, r)
+			h.setEntryCookie(w, r)
 			target := rest
 			if target == "" || target == "/" {
 				target = gateRedirectPath
@@ -254,8 +259,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		// Cookie holders may still use assets, API and media requests, but a
 		// top-level navigation typed/bookmarked without the token path is
-		// rejected even when the browser already has a valid gate cookie.
-		if isNavigationRequest(r) && isDirectNavigation(r) {
+		// rejected even when the browser already has a valid gate cookie. The
+		// one navigation caused by the token entry redirect is allowed through
+		// a short-lived, single-use entry cookie.
+		if isNavigationRequest(r) && isDirectNavigation(r) && !h.consumeEntryPass(w, r) {
 			writeJSONError(w, http.StatusForbidden, "use token entry url")
 			return
 		}
@@ -316,6 +323,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func deriveCookieValue(token, label string) string {
+	mac := hmac.New(sha256.New, []byte(token))
+	_, _ = mac.Write([]byte(label))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
 func (h *handler) authorized(r *http.Request) bool {
 	if cookie, err := r.Cookie(gateCookieName); err == nil {
 		if subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(h.gateCookieValue)) == 1 {
@@ -342,21 +355,52 @@ func (h *handler) gatePath(path string) (string, bool) {
 }
 
 func (h *handler) setGateCookie(w http.ResponseWriter, r *http.Request) {
-	secure := r.TLS != nil
-	if !secure {
-		if proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); strings.EqualFold(proto, "https") {
-			secure = true
-		}
-	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     gateCookieName,
 		Value:    h.gateCookieValue,
 		Path:     "/",
 		MaxAge:   gateCookieMaxAge,
 		HttpOnly: true,
-		Secure:   secure,
+		Secure:   h.gateCookieSecure(r),
 		SameSite: http.SameSiteLaxMode,
 	})
+}
+
+func (h *handler) gateCookieSecure(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0])
+	return strings.EqualFold(proto, "https")
+}
+
+func (h *handler) setEntryCookie(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     entryCookieName,
+		Value:    h.entryCookieValue,
+		Path:     "/",
+		MaxAge:   entryCookieAge,
+		HttpOnly: true,
+		Secure:   h.gateCookieSecure(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (h *handler) consumeEntryPass(w http.ResponseWriter, r *http.Request) bool {
+	cookie, err := r.Cookie(entryCookieName)
+	if err != nil || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(h.entryCookieValue)) != 1 {
+		return false
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     entryCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   h.gateCookieSecure(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+	return true
 }
 
 func (h *handler) redactURI(uri string) string {
