@@ -1,0 +1,559 @@
+// Package uhdweb implements the optional dedicated reverse proxy for the
+// UHDNow web frontend (www.uhdnow.com) and its playback-line domains.
+//
+// The UHDNow web player is a SPA served from the root of www.uhdnow.com that
+// resolves a playback domain (for example https://rfc.uhdnow.com) through its
+// own /api/v1 JSON API, then fetches media with HTTP Range requests from that
+// domain. To make the whole session go through this server, the proxy:
+//
+//   - forwards regular requests to the configured web upstream;
+//   - rewrites "domain" fields returned by the playback domain APIs so they
+//     point at this proxy under /__line/<base64url(origin)>/...;
+//   - forwards /__line/<token>/... requests to the matching playback origin,
+//     restricted to https and an allowlist of line host suffixes.
+package uhdweb
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"embyproxy/internal/config"
+	"embyproxy/internal/logging"
+)
+
+const (
+	linePrefix          = "/__line/"
+	healthPath          = "/__uhdproxy/health"
+	maxJSONRewriteBytes = 8 << 20
+	defaultReadTimeout  = 30 * time.Second
+	defaultIdleTimeout  = 120 * time.Second
+)
+
+var tokenQueryPattern = regexp.MustCompile(`(?i)([?&]token=)[^&]*`)
+
+type routeKey struct{}
+
+type routeInfo struct {
+	target         *url.URL
+	upstreamOrigin string
+	publicBase     string
+	lineToken      string
+}
+
+type handler struct {
+	cfg            config.UHDProxyConfig
+	log            *logging.Logger
+	hosts          map[string]struct{}
+	suffixes       []string
+	upstream       *url.URL
+	upstreamOrigin string
+	proxy          *httputil.ReverseProxy
+}
+
+// Server is the standalone HTTP(S) server hosting the UHDNow web proxy.
+type Server struct {
+	cfg     config.UHDProxyConfig
+	log     *logging.Logger
+	handler http.Handler
+	server  *http.Server
+}
+
+// New validates cfg and builds a proxy server. It does not bind any port
+// until ListenAndServe is called.
+func New(cfg config.UHDProxyConfig, log *logging.Logger) (*Server, error) {
+	h, err := newHandler(cfg, log, newTransport())
+	if err != nil {
+		return nil, err
+	}
+	return &Server{
+		cfg:     cfg,
+		log:     log,
+		handler: h,
+		server: &http.Server{
+			Addr:              cfg.Addr,
+			Handler:           h,
+			ReadHeaderTimeout: defaultReadTimeout,
+			IdleTimeout:       defaultIdleTimeout,
+		},
+	}, nil
+}
+
+// Handler returns the HTTP handler, mainly for tests.
+func (s *Server) Handler() http.Handler { return s.handler }
+
+// ListenAndServe binds cfg.Addr and serves until the server is shut down.
+func (s *Server) ListenAndServe() error {
+	ln, err := net.Listen("tcp", s.cfg.Addr)
+	if err != nil {
+		return err
+	}
+	if s.cfg.TLSCert != "" {
+		s.server.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		return s.server.ServeTLS(ln, s.cfg.TLSCert, s.cfg.TLSKey)
+	}
+	return s.server.Serve(ln)
+}
+
+// Serve serves on an existing listener, mainly for tests.
+func (s *Server) Serve(ln net.Listener) error { return s.server.Serve(ln) }
+
+// Shutdown gracefully stops the server.
+func (s *Server) Shutdown(ctx context.Context) error { return s.server.Shutdown(ctx) }
+
+func newTransport() http.RoundTripper {
+	return &http.Transport{
+		Proxy:                 nil,
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+		DisableCompression:    true,
+	}
+}
+
+func newHandler(cfg config.UHDProxyConfig, log *logging.Logger, transport http.RoundTripper) (*handler, error) {
+	if strings.TrimSpace(cfg.Addr) == "" {
+		cfg.Addr = ":8443"
+	}
+	if strings.TrimSpace(cfg.Upstream) == "" {
+		cfg.Upstream = "https://www.uhdnow.com"
+	}
+	upstream, err := url.Parse(strings.TrimRight(strings.TrimSpace(cfg.Upstream), "/"))
+	if err != nil || (upstream.Scheme != "http" && upstream.Scheme != "https") || upstream.Host == "" {
+		return nil, fmt.Errorf("invalid UHD_PROXY_UPSTREAM %q", cfg.Upstream)
+	}
+	hosts := make(map[string]struct{}, len(cfg.Hosts))
+	for _, host := range cfg.Hosts {
+		normalized := normalizeHost(host)
+		if normalized == "" {
+			continue
+		}
+		hosts[normalized] = struct{}{}
+	}
+	if len(hosts) == 0 {
+		return nil, errors.New("UHD_PROXY_HOSTS must contain at least one host when UHD proxy is enabled")
+	}
+	suffixes := make([]string, 0, len(cfg.AllowedLineSuffixes))
+	for _, suffix := range cfg.AllowedLineSuffixes {
+		normalized := normalizeSuffix(suffix)
+		if normalized == "" {
+			continue
+		}
+		suffixes = append(suffixes, normalized)
+	}
+	if len(suffixes) == 0 {
+		return nil, errors.New("UHD_PROXY_ALLOWED_LINE_SUFFIXES must contain at least one suffix")
+	}
+
+	h := &handler{
+		cfg:            cfg,
+		log:            log,
+		hosts:          hosts,
+		suffixes:       suffixes,
+		upstream:       upstream,
+		upstreamOrigin: upstream.Scheme + "://" + strings.ToLower(upstream.Host),
+	}
+	h.proxy = &httputil.ReverseProxy{
+		Rewrite:        h.rewrite,
+		ModifyResponse: h.modifyResponse,
+		ErrorHandler:   h.handleProxyError,
+		FlushInterval:  -1,
+		Transport:      transport,
+	}
+	return h, nil
+}
+
+func normalizeHost(raw string) string {
+	host := strings.TrimSpace(strings.ToLower(raw))
+	if host == "" {
+		return ""
+	}
+	if hostOnly, _, err := net.SplitHostPort(host); err == nil {
+		host = hostOnly
+	}
+	return strings.TrimSuffix(host, ".")
+}
+
+func normalizeSuffix(raw string) string {
+	suffix := strings.TrimSpace(strings.ToLower(raw))
+	suffix = strings.TrimPrefix(suffix, "*.")
+	suffix = strings.TrimPrefix(suffix, ".")
+	suffix = strings.TrimSuffix(suffix, ".")
+	return suffix
+}
+
+func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	if _, ok := h.hosts[normalizeHost(r.Host)]; !ok {
+		writeJSONError(w, http.StatusMisdirectedRequest, "misdirected")
+		return
+	}
+	if r.URL.Path == healthPath {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+		return
+	}
+
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	info := &routeInfo{publicBase: scheme + "://" + r.Host}
+
+	if strings.HasPrefix(r.URL.Path, linePrefix) {
+		rest := strings.TrimPrefix(r.URL.Path, linePrefix)
+		token := rest
+		after := "/"
+		if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+			token = rest[:idx]
+			after = rest[idx:]
+		}
+		lineOrigin, err := h.decodeLineToken(token)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "bad line token")
+			return
+		}
+		info.lineToken = token
+		info.upstreamOrigin = lineOrigin
+		info.target = &url.URL{Scheme: "https", Host: strings.TrimPrefix(lineOrigin, "https://"), Path: after, RawQuery: r.URL.RawQuery}
+	} else {
+		info.upstreamOrigin = h.upstreamOrigin
+		info.target = h.joinUpstream(r.URL.Path, r.URL.RawPath, r.URL.RawQuery)
+	}
+
+	outReq := r.Clone(context.WithValue(r.Context(), routeKey{}, info))
+	rec := &responseRecorder{ResponseWriter: w}
+	h.proxy.ServeHTTP(rec, outReq)
+
+	if h.log != nil && h.log.AccessEnabled() {
+		status := rec.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		h.log.Info("access", "request finished", map[string]any{
+			"event":   "requestFinished",
+			"mode":    "uhdweb",
+			"method":  r.Method,
+			"uri":     redactURI(r.URL.RequestURI()),
+			"status":  status,
+			"bytes":   rec.bytes,
+			"totalMs": time.Since(started).Milliseconds(),
+			"ip":      remoteIP(r.RemoteAddr),
+		})
+	}
+}
+
+func (h *handler) joinUpstream(path, rawPath, rawQuery string) *url.URL {
+	target := *h.upstream
+	basePath := strings.TrimRight(target.Path, "/")
+	if path == "" {
+		path = "/"
+	}
+	target.Path = basePath + path
+	if basePath == "" {
+		target.RawPath = rawPath
+	} else {
+		target.RawPath = ""
+	}
+	target.RawQuery = rawQuery
+	target.Fragment = ""
+	return &target
+}
+
+func (h *handler) decodeLineToken(token string) (string, error) {
+	if token == "" {
+		return "", errors.New("empty token")
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil {
+		return "", err
+	}
+	u, err := url.Parse(string(decoded))
+	if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("invalid line origin")
+	}
+	if u.Path != "" && u.Path != "/" {
+		return "", errors.New("invalid line origin path")
+	}
+	if !h.allowedLineOrigin(u) {
+		return "", errors.New("line origin not allowed")
+	}
+	return "https://" + strings.ToLower(u.Host), nil
+}
+
+func (h *handler) allowedLineOrigin(u *url.URL) bool {
+	if u == nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
+		return false
+	}
+	host := normalizeHost(u.Hostname())
+	if host == "" {
+		return false
+	}
+	for _, suffix := range h.suffixes {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *handler) rewrite(pr *httputil.ProxyRequest) {
+	info, _ := pr.In.Context().Value(routeKey{}).(*routeInfo)
+	if info == nil || info.target == nil {
+		return
+	}
+	target := info.target
+	pr.Out.URL.Scheme = target.Scheme
+	pr.Out.URL.Host = target.Host
+	pr.Out.URL.Path = target.Path
+	pr.Out.URL.RawPath = target.RawPath
+	pr.Out.URL.RawQuery = target.RawQuery
+	pr.Out.URL.ForceQuery = target.ForceQuery
+	pr.Out.URL.Fragment = ""
+	pr.Out.Host = target.Host
+	if pr.In.Header.Get("Origin") != "" {
+		pr.Out.Header.Set("Origin", info.upstreamOrigin)
+	}
+	if pr.In.Header.Get("Referer") != "" {
+		pr.Out.Header.Set("Referer", info.upstreamOrigin+"/")
+	}
+	// Ask upstream for an uncompressed body so JSON rewrites and Range
+	// passthrough never need to deal with content encodings.
+	pr.Out.Header.Set("Accept-Encoding", "identity")
+}
+
+func (h *handler) modifyResponse(resp *http.Response) error {
+	info, _ := resp.Request.Context().Value(routeKey{}).(*routeInfo)
+	if info == nil {
+		return nil
+	}
+	h.rewriteLocation(resp, info)
+	stripCookieDomains(resp.Header)
+	if resp.StatusCode != http.StatusOK || !isJSONRewritePath(resp.Request.URL.Path) {
+		return nil
+	}
+	if ct := strings.ToLower(resp.Header.Get("Content-Type")); !strings.Contains(ct, "json") {
+		return nil
+	}
+	original := resp.Body
+	body, err := io.ReadAll(io.LimitReader(original, maxJSONRewriteBytes+1))
+	if err != nil {
+		resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), original))
+		return nil
+	}
+	if len(body) > maxJSONRewriteBytes {
+		resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), original))
+		return nil
+	}
+	_ = original.Close()
+	rewritten, changed := h.rewriteJSON(resp.Request.URL.Path, body, info.publicBase)
+	if !changed {
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		return nil
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(rewritten))
+	resp.ContentLength = int64(len(rewritten))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(rewritten)))
+	resp.Header.Del("Content-Encoding")
+	resp.Header.Del("ETag")
+	return nil
+}
+
+func (h *handler) rewriteLocation(resp *http.Response, info *routeInfo) {
+	loc := resp.Header.Get("Location")
+	if loc == "" {
+		return
+	}
+	parsed, err := url.Parse(loc)
+	if err != nil || !parsed.IsAbs() {
+		return
+	}
+	origin := strings.ToLower(parsed.Scheme + "://" + parsed.Host)
+	if origin != strings.ToLower(info.upstreamOrigin) {
+		return
+	}
+	requestURI := parsed.EscapedPath()
+	if requestURI == "" {
+		requestURI = "/"
+	}
+	if parsed.RawQuery != "" {
+		requestURI += "?" + parsed.RawQuery
+	}
+	if info.lineToken != "" {
+		resp.Header.Set("Location", info.publicBase+linePrefix+info.lineToken+requestURI)
+		return
+	}
+	resp.Header.Set("Location", info.publicBase+requestURI)
+}
+
+func stripCookieDomains(header http.Header) {
+	cookies := header.Values("Set-Cookie")
+	if len(cookies) == 0 {
+		return
+	}
+	out := make([]string, 0, len(cookies))
+	for _, cookie := range cookies {
+		parts := strings.Split(cookie, ";")
+		kept := parts[:1]
+		for _, part := range parts[1:] {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(part)), "domain=") {
+				continue
+			}
+			kept = append(kept, part)
+		}
+		out = append(out, strings.Join(kept, ";"))
+	}
+	header["Set-Cookie"] = out
+}
+
+func isJSONRewritePath(path string) bool {
+	if path == "/api/v1/stream/playback/domains" || path == "/api/v1/subscriptions/domains" {
+		return true
+	}
+	return strings.HasPrefix(path, "/api/v1/") && strings.Contains(path, "/domains/") && strings.HasSuffix(path, "/resolve")
+}
+
+func (h *handler) rewriteJSON(path string, body []byte, publicBase string) ([]byte, bool) {
+	var root map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	if err := decoder.Decode(&root); err != nil {
+		return body, false
+	}
+	changed := false
+	if path == "/api/v1/stream/playback/domains" || path == "/api/v1/subscriptions/domains" {
+		if items, ok := root["data"].([]any); ok {
+			for _, item := range items {
+				entry, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				domain, ok := entry["domain"].(string)
+				if !ok {
+					continue
+				}
+				if rewritten, ok := h.lineURL(domain, publicBase); ok {
+					entry["domain"] = rewritten
+					changed = true
+				}
+			}
+		}
+	} else if data, ok := root["data"].(map[string]any); ok {
+		if domain, ok := data["domain"].(string); ok {
+			if rewritten, ok := h.lineURL(domain, publicBase); ok {
+				data["domain"] = rewritten
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return body, false
+	}
+	rewritten, err := json.Marshal(root)
+	if err != nil {
+		return body, false
+	}
+	return rewritten, true
+}
+
+func (h *handler) lineURL(domain, publicBase string) (string, bool) {
+	parsed, err := url.Parse(strings.TrimSpace(domain))
+	if err != nil || !h.allowedLineOrigin(parsed) {
+		return "", false
+	}
+	token := base64.RawURLEncoding.EncodeToString([]byte("https://" + strings.ToLower(parsed.Host)))
+	return publicBase + linePrefix + token, true
+}
+
+func (h *handler) handleProxyError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	if h.log != nil {
+		h.log.Warn("uhdweb", "upstream request failed", map[string]any{
+			"event":  "uhdWebUpstreamFailed",
+			"method": r.Method,
+			"uri":    redactURI(r.URL.RequestURI()),
+			"error":  err.Error(),
+		})
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusBadGateway)
+	_, _ = w.Write([]byte(`{"error":"upstream unreachable"}`))
+}
+
+func writeJSONError(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_, _ = fmt.Fprintf(w, `{"error":%q}`, message)
+}
+
+type responseRecorder struct {
+	http.ResponseWriter
+	status int
+	bytes  int64
+}
+
+func (r *responseRecorder) WriteHeader(status int) {
+	if r.status == 0 {
+		r.status = status
+	}
+	r.ResponseWriter.WriteHeader(status)
+}
+
+func (r *responseRecorder) Write(p []byte) (int, error) {
+	if r.status == 0 {
+		r.status = http.StatusOK
+	}
+	n, err := r.ResponseWriter.Write(p)
+	r.bytes += int64(n)
+	return n, err
+}
+
+func (r *responseRecorder) Flush() {
+	if flusher, ok := r.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (r *responseRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hijacker, ok := r.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, http.ErrNotSupported
+	}
+	return hijacker.Hijack()
+}
+
+func (r *responseRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
+func redactURI(uri string) string {
+	return tokenQueryPattern.ReplaceAllString(uri, "${1}***")
+}
+
+func remoteIP(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		return remoteAddr
+	}
+	return host
+}

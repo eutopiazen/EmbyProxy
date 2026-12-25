@@ -2,6 +2,7 @@ package config
 
 import (
 	"bufio"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -26,6 +27,19 @@ type Config struct {
 	AdminToken       string
 	Admin2FADisabled bool
 	Defaults         Defaults
+	UHDProxy         UHDProxyConfig
+}
+
+// UHDProxyConfig configures the optional dedicated reverse proxy for the
+// UHDNow web frontend (www.uhdnow.com) and its playback-line domains.
+type UHDProxyConfig struct {
+	Enabled             bool
+	Addr                string
+	Hosts               []string
+	Upstream            string
+	AllowedLineSuffixes []string
+	TLSCert             string
+	TLSKey              string
 }
 
 type ProxyEnv struct {
@@ -62,7 +76,60 @@ func Load() (Config, error) {
 			ProgressThrottleMS: 1200,
 		},
 	}
+	uhdProxy, err := loadUHDProxyConfig()
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.UHDProxy = uhdProxy
 	return cfg, nil
+}
+
+func loadUHDProxyConfig() (UHDProxyConfig, error) {
+	cfg := UHDProxyConfig{
+		Enabled:             envBool("UHD_PROXY_ENABLED", false),
+		Addr:                envStringNonEmpty("UHD_PROXY_ADDR", ":8443"),
+		Hosts:               envList("UHD_PROXY_HOSTS", nil),
+		Upstream:            envStringNonEmpty("UHD_PROXY_UPSTREAM", "https://www.uhdnow.com"),
+		AllowedLineSuffixes: envListNonEmpty("UHD_PROXY_ALLOWED_LINE_SUFFIXES", []string{".uhdnow.com"}),
+		TLSCert:             strings.TrimSpace(os.Getenv("UHD_PROXY_TLS_CERT")),
+		TLSKey:              strings.TrimSpace(os.Getenv("UHD_PROXY_TLS_KEY")),
+	}
+	if cfg.Enabled && len(cfg.Hosts) == 0 {
+		return UHDProxyConfig{}, fmt.Errorf("UHD_PROXY_HOSTS is required when UHD_PROXY_ENABLED=true")
+	}
+	if (cfg.TLSCert == "") != (cfg.TLSKey == "") {
+		return UHDProxyConfig{}, fmt.Errorf("UHD_PROXY_TLS_CERT and UHD_PROXY_TLS_KEY must both be set or both be empty")
+	}
+	return cfg, nil
+}
+
+func envStringNonEmpty(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envList(key string, fallback []string) []string {
+	v, ok := os.LookupEnv(key)
+	if !ok {
+		return fallback
+	}
+	parts := strings.Split(v, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if item := strings.TrimSpace(part); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func envListNonEmpty(key string, fallback []string) []string {
+	if strings.TrimSpace(os.Getenv(key)) == "" {
+		return fallback
+	}
+	return envList(key, fallback)
 }
 
 func (c Config) Addr() string {

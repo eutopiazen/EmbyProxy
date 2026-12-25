@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 	"embyproxy/internal/scheduler"
 	"embyproxy/internal/storage"
 	"embyproxy/internal/telegram"
+	"embyproxy/internal/uhdweb"
 )
 
 func main() {
@@ -98,11 +100,38 @@ func main() {
 		}
 	}()
 
+	var uhdServer *uhdweb.Server
+	if cfg.UHDProxy.Enabled {
+		uhdServer, err = uhdweb.New(cfg.UHDProxy, log)
+		if err != nil {
+			log.Error("startup", "uhd web proxy config invalid", map[string]any{"event": "uhdWebProxyConfigInvalid", "error": err.Error()})
+			os.Exit(1)
+		}
+		go func() {
+			log.Info("startup", "uhd web proxy listening", map[string]any{
+				"event":    "uhdWebProxyListening",
+				"addr":     cfg.UHDProxy.Addr,
+				"hosts":    strings.Join(cfg.UHDProxy.Hosts, ","),
+				"upstream": cfg.UHDProxy.Upstream,
+				"tls":      cfg.UHDProxy.TLSCert != "",
+			})
+			if err := uhdServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Error("startup", "uhd web proxy failed", map[string]any{"event": "uhdWebProxyFailed", "error": err.Error()})
+				stop()
+			}
+		}()
+	}
+
 	<-ctx.Done()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		log.Error("shutdown", "server shutdown failed", map[string]any{"event": "serverShutdownFailed", "error": err.Error()})
+	}
+	if uhdServer != nil {
+		if err := uhdServer.Shutdown(shutdownCtx); err != nil {
+			log.Error("shutdown", "uhd web proxy shutdown failed", map[string]any{"event": "uhdWebProxyShutdownFailed", "error": err.Error()})
+		}
 	}
 }
 

@@ -123,6 +123,44 @@ Docker 运行时建议把 `/app/data` 挂载到宿主机目录，避免容器删
 
 启用 2FA 后如果更改 `ADMIN_TOKEN`，需要重新设置 2FA。
 
+## UHDNow 网页专用反代（自用扩展）
+
+本分支额外内置了一个可选的 UHDNow 网页反代，用于让 `www.uhdnow.com` 的网页版播放链路整体走本机：脚本、接口、WASM 播放器以及播放线路域名（如 `rfc.uhdnow.com`）的 Range 媒体请求都会经过本程序所在服务器。默认关闭，不使用时不产生任何监听和请求。
+
+工作方式：
+
+- 普通请求转发到 `UHD_PROXY_UPSTREAM`（默认 `https://www.uhdnow.com`）。
+- 改写 `/api/v1/stream/playback/domains`、`/api/v1/subscriptions/domains` 返回项里的 `domain`，以及 `.../domains/{id}/resolve` 返回里的 `data.domain`，统一指向本代理的 `/__line/<base64url(上游源站)>/` 前缀。
+- `/__line/...` 请求转发到对应播放源站，仅允许 `https://` 且主机名命中 `UHD_PROXY_ALLOWED_LINE_SUFFIXES` 的域名，避免成为开放代理。
+- 透传 Range/206、字幕、WASM 与 WebSocket 升级；转发前统一向源站要求未压缩响应，并改写 Origin/Referer/Location 及去掉上游 Cookie 的 Domain 属性。
+
+配置示例（在原有 `.env` 基础上追加）：
+
+```env
+UHD_PROXY_ENABLED=true
+UHD_PROXY_ADDR=:443
+UHD_PROXY_HOSTS=uhd.example.com
+UHD_PROXY_TLS_CERT=/path/to/fullchain.pem
+UHD_PROXY_TLS_KEY=/path/to/privkey.pem
+```
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `UHD_PROXY_ENABLED` | `false` | 是否启用 UHDNow 网页反代 |
+| `UHD_PROXY_ADDR` | `:8443` | 独立监听地址与端口；配 TLS 时用 `:443` 之类 |
+| `UHD_PROXY_HOSTS` | 无 | 允许访问的代理主机名，英文逗号分隔；启用时必填 |
+| `UHD_PROXY_UPSTREAM` | `https://www.uhdnow.com` | 网页与接口源站 |
+| `UHD_PROXY_ALLOWED_LINE_SUFFIXES` | `.uhdnow.com` | 允许的播放线路域名后缀，英文逗号分隔，同时匹配后缀本身及其子域 |
+| `UHD_PROXY_TLS_CERT` | 空 | TLS 证书链文件绝对路径；与下项必须同时填写或同时留空 |
+| `UHD_PROXY_TLS_KEY` | 空 | TLS 私钥文件绝对路径 |
+
+说明：
+
+- 入口使用独立端口/域名，不占用 Emby 节点路径，也不要求 SPA 支持子路径（网页资源固定在根路径 `/assets`、`/wasm`）。
+- 健康检查：`GET /__uhdproxy/health` 返回 `{"ok":true}`，可用于探活。
+- 该代理不保存登录态，用户需在代理域名下重新登录 UHDNow；Passkey 登录因 RP ID 绑定原域名不可用，账号密码 + TOTP 正常。
+- 证书续期（如 Let's Encrypt / acme.sh）后需重启本程序，新的证书才会生效。
+
 ## 多实例同步
 
 在管理界面节点页点击“同步”，可将当前实例的节点推送到其他 EmbyProxy 实例。
