@@ -82,7 +82,7 @@ func TestUHDProxyConfigDefaults(t *testing.T) {
 func TestUHDProxyConfigDefaultsWhenUnset(t *testing.T) {
 	t.Chdir(t.TempDir())
 	t.Setenv("UHD_PROXY_ENABLED", "false")
-	for _, key := range []string{"UHD_PROXY_ADDR", "UHD_PROXY_UPSTREAM", "UHD_PROXY_ALLOWED_LINE_SUFFIXES", "UHD_PROXY_HOSTS", "UHD_PROXY_TLS_CERT", "UHD_PROXY_TLS_KEY", "UHD_PROXY_ACCESS_TOKEN"} {
+	for _, key := range []string{"UHD_PROXY_ADDR", "UHD_PROXY_UPSTREAM", "UHD_PROXY_ALLOWED_LINE_SUFFIXES", "UHD_PROXY_HOSTS", "UHD_PROXY_TLS_CERT", "UHD_PROXY_TLS_KEY", "UHD_PROXY_ACCESS_TOKEN", "UHD_PROXY_AUTH_USER", "UHD_PROXY_AUTH_PASS"} {
 		t.Setenv(key, "")
 		// t.Setenv cannot unset, so remove explicitly and restore after test.
 		unsetEnvForTest(t, key)
@@ -181,4 +181,43 @@ func TestUHDProxyAccessTokenParsed(t *testing.T) {
 	if cfg.UHDProxy.AccessToken != "token_0123456789abcdef" {
 		t.Fatalf("AccessToken = %q", cfg.UHDProxy.AccessToken)
 	}
+}
+
+func TestUHDProxyBasicAuthConfig(t *testing.T) {
+	t.Run("user and pass", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		t.Setenv("UHD_PROXY_ENABLED", "true")
+		t.Setenv("UHD_PROXY_HOSTS", "uhd.example.com")
+		t.Setenv("UHD_PROXY_AUTH_USER", " uhd ")
+		t.Setenv("UHD_PROXY_AUTH_PASS", " secret-pass ")
+		unsetEnvForTest(t, "UHD_PROXY_ACCESS_TOKEN")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.UHDProxy.AuthUser != "uhd" || cfg.UHDProxy.AuthPass != "secret-pass" {
+			t.Fatalf("auth = %q / %q", cfg.UHDProxy.AuthUser, cfg.UHDProxy.AuthPass)
+		}
+	})
+	t.Run("user without pass", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		t.Setenv("UHD_PROXY_ENABLED", "true")
+		t.Setenv("UHD_PROXY_HOSTS", "uhd.example.com")
+		t.Setenv("UHD_PROXY_AUTH_USER", "uhd")
+		unsetEnvForTest(t, "UHD_PROXY_AUTH_PASS")
+		if _, err := Load(); err == nil {
+			t.Fatalf("Load() succeeded, want error")
+		}
+	})
+	t.Run("token and basic together", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		t.Setenv("UHD_PROXY_ENABLED", "true")
+		t.Setenv("UHD_PROXY_HOSTS", "uhd.example.com")
+		t.Setenv("UHD_PROXY_AUTH_USER", "uhd")
+		t.Setenv("UHD_PROXY_AUTH_PASS", "secret-pass")
+		t.Setenv("UHD_PROXY_ACCESS_TOKEN", "0123456789abcdef0123456789abcdef")
+		if _, err := Load(); err == nil {
+			t.Fatalf("Load() succeeded, want error")
+		}
+	})
 }

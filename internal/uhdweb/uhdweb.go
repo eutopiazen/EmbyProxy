@@ -76,6 +76,8 @@ type handler struct {
 	upstream         *url.URL
 	upstreamOrigin   string
 	accessToken      string
+	authUser         string
+	authPass         string
 	gateCookieValue  string
 	entryCookieValue string
 	proxy            *httputil.ReverseProxy
@@ -180,9 +182,23 @@ func newHandler(cfg config.UHDProxyConfig, log *logging.Logger, transport http.R
 	}
 
 	accessToken := strings.TrimSpace(cfg.AccessToken)
+	authUser := strings.TrimSpace(cfg.AuthUser)
+	authPass := strings.TrimSpace(cfg.AuthPass)
+	if (authUser == "") != (authPass == "") {
+		return nil, errors.New("UHD_PROXY_AUTH_USER and UHD_PROXY_AUTH_PASS must both be set or both be empty")
+	}
+	if authUser != "" && accessToken != "" {
+		return nil, errors.New("UHD_PROXY_ACCESS_TOKEN cannot be combined with UHD_PROXY_AUTH_USER/UHD_PROXY_AUTH_PASS")
+	}
 	gateCookieValue := ""
 	entryCookieValue := ""
-	if accessToken != "" {
+	switch {
+	case authUser != "":
+		if strings.ContainsAny(authUser, ":") || len(authUser) > 128 || len(authPass) > 256 {
+			return nil, errors.New("invalid UHD_PROXY_AUTH_USER or UHD_PROXY_AUTH_PASS")
+		}
+		gateCookieValue = deriveCookieValue(authUser+"\x00"+authPass, "uhd-basic-gate-v1")
+	case accessToken != "":
 		if !accessTokenRE.MatchString(accessToken) {
 			return nil, errors.New("UHD_PROXY_ACCESS_TOKEN must be 16-128 characters of [A-Za-z0-9_-]")
 		}
@@ -198,6 +214,8 @@ func newHandler(cfg config.UHDProxyConfig, log *logging.Logger, transport http.R
 		upstream:         upstream,
 		upstreamOrigin:   upstream.Scheme + "://" + strings.ToLower(upstream.Host),
 		accessToken:      accessToken,
+		authUser:         authUser,
+		authPass:         authPass,
 		gateCookieValue:  gateCookieValue,
 		entryCookieValue: entryCookieValue,
 	}
@@ -236,7 +254,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMisdirectedRequest, "misdirected")
 		return
 	}
-	if h.accessToken != "" {
+	if h.authUser != "" {
+		if !h.basicAuthorized(w, r) {
+			return
+		}
+	} else if h.accessToken != "" {
 		// A token-prefixed path is always the entry link: set the gate cookie
 		// and strip the token prefix by redirecting to the remaining path.
 		if rest, ok := h.gatePath(r.URL.Path); ok {
@@ -327,6 +349,25 @@ func deriveCookieValue(token, label string) string {
 	mac := hmac.New(sha256.New, []byte(token))
 	_, _ = mac.Write([]byte(label))
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func (h *handler) basicAuthorized(w http.ResponseWriter, r *http.Request) bool {
+	if cookie, err := r.Cookie(gateCookieName); err == nil {
+		if subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(h.gateCookieValue)) == 1 {
+			return true
+		}
+	}
+	if user, pass, ok := r.BasicAuth(); ok {
+		userOK := subtle.ConstantTimeCompare([]byte(user), []byte(h.authUser)) == 1
+		passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(h.authPass)) == 1
+		if userOK && passOK {
+			h.setGateCookie(w, r)
+			return true
+		}
+	}
+	w.Header().Set("WWW-Authenticate", `Basic realm="UHDNow", charset="UTF-8"`)
+	writeJSONError(w, http.StatusUnauthorized, "authentication required")
+	return false
 }
 
 func (h *handler) authorized(r *http.Request) bool {
@@ -523,6 +564,13 @@ func (h *handler) rewrite(pr *httputil.ProxyRequest) {
 	}
 	if pr.In.Header.Get("Referer") != "" {
 		pr.Out.Header.Set("Referer", info.upstreamOrigin+"/")
+	}
+	// The access-gate HTTP Basic header is for this proxy only. Upstream must
+	// not see it; the SPA's own application Authorization token is preserved.
+	if h.authUser != "" {
+		if authz := strings.TrimSpace(pr.Out.Header.Get("Authorization")); len(authz) >= 6 && strings.EqualFold(authz[:6], "basic ") {
+			pr.Out.Header.Del("Authorization")
+		}
 	}
 	// Ask upstream for an uncompressed body so JSON rewrites and Range
 	// passthrough never need to deal with content encodings.

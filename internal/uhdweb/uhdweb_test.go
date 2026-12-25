@@ -490,6 +490,126 @@ func TestAccessTokenGate(t *testing.T) {
 	}
 }
 
+func TestBasicAuthGate(t *testing.T) {
+	const (
+		user = "uhd"
+		pass = "test-pass-123456"
+	)
+	var upstreamHits int
+	var lastAuth string
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		lastAuth = r.Header.Get("Authorization")
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer upstream.Close()
+
+	cfg := config.UHDProxyConfig{
+		Enabled:             true,
+		Hosts:               []string{"uhd.test"},
+		Upstream:            upstream.URL,
+		AllowedLineSuffixes: []string{"uhdnow.com"},
+		AuthUser:            user,
+		AuthPass:            pass,
+	}
+	h, err := newHandler(cfg, logging.New("silent", false), testTransport())
+	if err != nil {
+		t.Fatalf("newHandler() error = %v", err)
+	}
+
+	// 1. no credentials -> 401 Basic challenge, upstream untouched
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://uhd.test/stream", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("no auth status = %d, want 401", rec.Code)
+	}
+	if got := rec.Header().Get("WWW-Authenticate"); !strings.HasPrefix(got, "Basic ") {
+		t.Fatalf("WWW-Authenticate = %q, want Basic challenge", got)
+	}
+	if upstreamHits != 0 {
+		t.Fatalf("upstream hits = %d, want 0", upstreamHits)
+	}
+
+	// 2. wrong password -> 401
+	req := httptest.NewRequest(http.MethodGet, "https://uhd.test/stream", nil)
+	req.SetBasicAuth(user, "wrong")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong pass status = %d, want 401", rec.Code)
+	}
+
+	// 3. correct credentials -> 200 and a persistent gate cookie
+	req = httptest.NewRequest(http.MethodGet, "https://uhd.test/stream", nil)
+	req.SetBasicAuth(user, pass)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "ok" {
+		t.Fatalf("basic auth status=%d body=%q", rec.Code, rec.Body.String())
+	}
+	var gate *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == gateCookieName {
+			gate = c
+		}
+	}
+	if gate == nil || gate.Value == "" || !gate.HttpOnly || !gate.Secure || gate.MaxAge != gateCookieMaxAge {
+		t.Fatalf("gate cookie = %+v", gate)
+	}
+	if lastAuth != "" {
+		t.Fatalf("upstream saw Basic gate Authorization = %q, want stripped", lastAuth)
+	}
+
+	// 4. cookie alone works, even when the SPA overrides Authorization with its own token
+	req = httptest.NewRequest(http.MethodGet, "https://uhd.test/api/v1/stream/me", nil)
+	req.AddCookie(gate)
+	req.Header.Set("Authorization", "app-session-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cookie + app Authorization status = %d, want 200", rec.Code)
+	}
+	if lastAuth != "app-session-token" {
+		t.Fatalf("upstream app Authorization = %q, want preserved", lastAuth)
+	}
+
+	// 5. after login there is no navigation restriction (root works with cookie)
+	req = httptest.NewRequest(http.MethodGet, "https://uhd.test/", nil)
+	req.AddCookie(gate)
+	req.Header.Set("Accept", "text/html")
+	req.Header.Set("Sec-Fetch-Mode", "navigate")
+	req.Header.Set("Sec-Fetch-Dest", "document")
+	req.Header.Set("Sec-Fetch-Site", "none")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("root navigation with cookie status = %d, want 200", rec.Code)
+	}
+
+	// 6. health is protected too
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://uhd.test"+healthPath, nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("health without auth status = %d, want 401", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodGet, "https://uhd.test"+healthPath, nil)
+	req.AddCookie(gate)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("health with cookie status = %d, want 200", rec.Code)
+	}
+
+	// 7. invalid cookie without Basic -> 401
+	req = httptest.NewRequest(http.MethodGet, "https://uhd.test/stream", nil)
+	req.AddCookie(&http.Cookie{Name: gateCookieName, Value: "stale"})
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("bad cookie status = %d, want 401", rec.Code)
+	}
+}
+
 func TestRedactGateTokenInURI(t *testing.T) {
 	const token = "0123456789abcdef0123456789abcdef"
 	cfg := config.UHDProxyConfig{
@@ -550,6 +670,8 @@ func TestNewRejectsInvalidConfig(t *testing.T) {
 		"no hosts":     {Upstream: "https://www.uhdnow.com", AllowedLineSuffixes: []string{"uhdnow.com"}},
 		"no suffixes":  {Hosts: []string{"uhd.test"}, Upstream: "https://www.uhdnow.com"},
 		"short token":  {Hosts: []string{"uhd.test"}, Upstream: "https://www.uhdnow.com", AllowedLineSuffixes: []string{"uhdnow.com"}, AccessToken: "short"},
+		"user no pass": {Hosts: []string{"uhd.test"}, Upstream: "https://www.uhdnow.com", AllowedLineSuffixes: []string{"uhdnow.com"}, AuthUser: "uhd"},
+		"both modes":   {Hosts: []string{"uhd.test"}, Upstream: "https://www.uhdnow.com", AllowedLineSuffixes: []string{"uhdnow.com"}, AccessToken: "0123456789abcdef0123456789abcdef", AuthUser: "uhd", AuthPass: "pass"},
 	}
 	for name, cfg := range cases {
 		t.Run(name, func(t *testing.T) {

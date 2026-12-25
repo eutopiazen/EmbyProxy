@@ -43,6 +43,8 @@ type UHDProxyConfig struct {
 	TLSCert             string
 	TLSKey              string
 	AccessToken         string
+	AuthUser            string
+	AuthPass            string
 }
 
 type ProxyEnv struct {
@@ -102,12 +104,20 @@ func loadUHDProxyConfig() (UHDProxyConfig, error) {
 		TLSCert:             strings.TrimSpace(os.Getenv("UHD_PROXY_TLS_CERT")),
 		TLSKey:              strings.TrimSpace(os.Getenv("UHD_PROXY_TLS_KEY")),
 		AccessToken:         strings.TrimSpace(os.Getenv("UHD_PROXY_ACCESS_TOKEN")),
+		AuthUser:            strings.TrimSpace(os.Getenv("UHD_PROXY_AUTH_USER")),
+		AuthPass:            strings.TrimSpace(os.Getenv("UHD_PROXY_AUTH_PASS")),
 	}
 	if cfg.Enabled && len(cfg.Hosts) == 0 {
 		return UHDProxyConfig{}, fmt.Errorf("UHD_PROXY_HOSTS is required when UHD_PROXY_ENABLED=true")
 	}
 	if (cfg.TLSCert == "") != (cfg.TLSKey == "") {
 		return UHDProxyConfig{}, fmt.Errorf("UHD_PROXY_TLS_CERT and UHD_PROXY_TLS_KEY must both be set or both be empty")
+	}
+	if (cfg.AuthUser == "") != (cfg.AuthPass == "") {
+		return UHDProxyConfig{}, fmt.Errorf("UHD_PROXY_AUTH_USER and UHD_PROXY_AUTH_PASS must both be set or both be empty")
+	}
+	if cfg.AuthUser != "" && cfg.AccessToken != "" {
+		return UHDProxyConfig{}, fmt.Errorf("UHD_PROXY_ACCESS_TOKEN cannot be combined with UHD_PROXY_AUTH_USER/UHD_PROXY_AUTH_PASS")
 	}
 	return cfg, nil
 }

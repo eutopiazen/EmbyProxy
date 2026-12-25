@@ -137,15 +137,17 @@ Docker 运行时建议把 `/app/data` 挂载到宿主机目录，避免容器删
 - 改写 `/api/v1/stream/playback/domains`、`/api/v1/subscriptions/domains` 返回项里的 `domain`，以及 `.../domains/{id}/resolve` 返回里的 `data.domain`，统一指向本代理的 `/__line/<base64url(上游源站)>/` 前缀。
 - `/__line/...` 请求转发到对应播放源站，仅允许 `https://` 且主机名命中 `UHD_PROXY_ALLOWED_LINE_SUFFIXES` 的域名，避免成为开放代理。
 - 透传 Range/206、字幕、WASM 与 WebSocket 升级；转发前统一向源站要求未压缩响应，并改写 Origin/Referer/Location 及去掉上游 Cookie 的 Domain 属性。
-- 设置 `UHD_PROXY_ACCESS_TOKEN` 后启用访问令牌：入口是 `https://<代理域名>:<端口>/<令牌>/stream`（裸 `/<令牌>` 跳到 `/stream`），服务端校验后写入 90 天有效期的 HttpOnly Cookie 并重定向去掉令牌前缀；资源、接口与媒体请求凭 Cookie 放行。没有有效 Cookie 返回 403；脚本请求也可用请求头 `X-UHD-Token: <令牌>` 通过校验。
-- 已持 Cookie 的浏览器在地址栏直接输入/书签打开根路径等站点 URL（`Sec-Fetch-Site: none` 或跨站跳转的文档导航）同样返回 403，必须从带令牌的入口链接进入；站内导航与同源刷新（`Sec-Fetch-Site: same-origin`）不受影响。
+- 访问保护（二选一）：
+  - `UHD_PROXY_AUTH_USER` + `UHD_PROXY_AUTH_PASS`（推荐）：浏览器打开站点时弹出原生账密验证（HTTP Basic），校验通过后服务端写入 90 天有效期的 HttpOnly Cookie（`uhd_gate`）；之后页面、接口、WASM 与媒体请求都凭 Cookie 放行。因后续请求不再依赖 `Authorization` 头，不会被 UHD 网页自己写入的 `Authorization` 登录令牌覆盖；登录后可自由返回首页/切页面，不受 URL 影响。
+  - `UHD_PROXY_ACCESS_TOKEN`（旧方式）：入口为 `https://<域名>:<端口>/<令牌>/stream`，首访写 Cookie 后去掉令牌；地址栏直接输入根路径返回 403。两种方式不能同时启用。
 
 配置示例（共享主服务的 9090 端口，不占用 443）：
 
 ```env
 UHD_PROXY_ENABLED=true
 UHD_PROXY_HOSTS=uhd.example.com
-UHD_PROXY_ACCESS_TOKEN=请填写至少16位的随机令牌
+UHD_PROXY_AUTH_USER=uhd
+UHD_PROXY_AUTH_PASS=请填写足够长的随机密码
 ```
 
 独立端口示例（可选）：
@@ -154,7 +156,8 @@ UHD_PROXY_ACCESS_TOKEN=请填写至少16位的随机令牌
 UHD_PROXY_ENABLED=true
 UHD_PROXY_ADDR=:8443
 UHD_PROXY_HOSTS=uhd.example.com
-UHD_PROXY_ACCESS_TOKEN=请填写至少16位的随机令牌
+UHD_PROXY_AUTH_USER=uhd
+UHD_PROXY_AUTH_PASS=请填写足够长的随机密码
 UHD_PROXY_TLS_CERT=/path/to/fullchain.pem
 UHD_PROXY_TLS_KEY=/path/to/privkey.pem
 ```
@@ -166,7 +169,9 @@ UHD_PROXY_TLS_KEY=/path/to/privkey.pem
 | `UHD_PROXY_HOSTS` | 无 | 允许访问的代理主机名，英文逗号分隔；启用时必填 |
 | `UHD_PROXY_UPSTREAM` | `https://www.uhdnow.com` | 网页与接口源站 |
 | `UHD_PROXY_ALLOWED_LINE_SUFFIXES` | `.uhdnow.com` | 允许的播放线路域名后缀，英文逗号分隔，同时匹配后缀本身及其子域 |
-| `UHD_PROXY_ACCESS_TOKEN` | 空 | 访问令牌（16~128 位 `A-Za-z0-9_-`）；留空则不启用访问校验，任何人都能访问代理 |
+| `UHD_PROXY_AUTH_USER` | 空 | 访问验证用户名；与 `UHD_PROXY_AUTH_PASS` 同时填写启用账密验证（Basic）并写入 90 天 Cookie |
+| `UHD_PROXY_AUTH_PASS` | 空 | 访问验证密码；与用户名同时填写或同时留空 |
+| `UHD_PROXY_ACCESS_TOKEN` | 空 | 旧方式访问令牌（16~128 位 `A-Za-z0-9_-`）；不能与上面的账密方式同时启用；三种都留空则不启用访问校验 |
 | `UHD_PROXY_TLS_CERT` | 空 | 仅独立监听模式使用：TLS 证书链文件绝对路径；与下项必须同时填写或同时留空 |
 | `UHD_PROXY_TLS_KEY` | 空 | 仅独立监听模式使用：TLS 私钥文件绝对路径 |
 
