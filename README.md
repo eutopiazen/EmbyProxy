@@ -137,7 +137,8 @@ Docker 运行时建议把 `/app/data` 挂载到宿主机目录，避免容器删
 - 改写 `/api/v1/stream/playback/domains`、`/api/v1/subscriptions/domains` 返回项里的 `domain`，以及 `.../domains/{id}/resolve` 返回里的 `data.domain`，统一指向本代理的 `/__line/<base64url(上游源站)>/` 前缀。
 - `/__line/...` 请求转发到对应播放源站，仅允许 `https://` 且主机名命中 `UHD_PROXY_ALLOWED_LINE_SUFFIXES` 的域名，避免成为开放代理。
 - 透传 Range/206、字幕、WASM 与 WebSocket 升级；转发前统一向源站要求未压缩响应，并改写 Origin/Referer/Location 及去掉上游 Cookie 的 Domain 属性。
-- 设置 `UHD_PROXY_ACCESS_TOKEN` 后启用访问令牌：首次访问 `https://<代理域名>:<端口>/<令牌>` 或 `/<令牌>/任意路径`，服务端校验后写入 90 天有效期的 HttpOnly Cookie 并重定向到 `/<路径>`（裸令牌跳转到 `/stream`）；之后同一浏览器可直接使用。没有有效 Cookie 的请求返回 403；脚本请求也可用请求头 `X-UHD-Token: <令牌>` 通过校验。
+- 设置 `UHD_PROXY_ACCESS_TOKEN` 后启用访问令牌：入口是 `https://<代理域名>:<端口>/<令牌>/stream`（裸 `/<令牌>` 跳到 `/stream`），服务端校验后写入 90 天有效期的 HttpOnly Cookie 并重定向去掉令牌前缀；资源、接口与媒体请求凭 Cookie 放行。没有有效 Cookie 返回 403；脚本请求也可用请求头 `X-UHD-Token: <令牌>` 通过校验。
+- 已持 Cookie 的浏览器在地址栏直接输入/书签打开根路径等站点 URL（`Sec-Fetch-Site: none` 或跨站跳转的文档导航）同样返回 403，必须从带令牌的入口链接进入；站内导航与同源刷新（`Sec-Fetch-Site: same-origin`）不受影响。
 
 配置示例（共享主服务的 9090 端口，不占用 443）：
 

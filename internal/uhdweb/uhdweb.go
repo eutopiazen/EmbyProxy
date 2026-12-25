@@ -232,23 +232,33 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMisdirectedRequest, "misdirected")
 		return
 	}
-	if h.accessToken != "" && !h.authorized(r) {
-		rest, ok := h.gatePath(r.URL.Path)
-		if !ok {
+	if h.accessToken != "" {
+		// A token-prefixed path is always the entry link: set the gate cookie
+		// and strip the token prefix by redirecting to the remaining path.
+		if rest, ok := h.gatePath(r.URL.Path); ok {
+			h.setGateCookie(w, r)
+			target := rest
+			if target == "" || target == "/" {
+				target = gateRedirectPath
+			}
+			if r.URL.RawQuery != "" {
+				target += "?" + r.URL.RawQuery
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			http.Redirect(w, r, target, http.StatusFound)
+			return
+		}
+		if !h.authorized(r) {
 			writeJSONError(w, http.StatusForbidden, "forbidden")
 			return
 		}
-		h.setGateCookie(w, r)
-		target := rest
-		if target == "" || target == "/" {
-			target = gateRedirectPath
+		// Cookie holders may still use assets, API and media requests, but a
+		// top-level navigation typed/bookmarked without the token path is
+		// rejected even when the browser already has a valid gate cookie.
+		if isNavigationRequest(r) && isDirectNavigation(r) {
+			writeJSONError(w, http.StatusForbidden, "use token entry url")
+			return
 		}
-		if r.URL.RawQuery != "" {
-			target += "?" + r.URL.RawQuery
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		http.Redirect(w, r, target, http.StatusFound)
-		return
 	}
 	if r.URL.Path == healthPath {
 		w.Header().Set("Content-Type", "application/json")
@@ -363,6 +373,37 @@ func (h *handler) redactURI(uri string) string {
 	default:
 		return uri
 	}
+}
+
+func isNavigationRequest(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	mode := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")))
+	if mode == "navigate" {
+		return true
+	}
+	if mode != "" {
+		return false
+	}
+	dest := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")))
+	if dest == "document" {
+		return true
+	}
+	if dest != "" {
+		return false
+	}
+	return strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html")
+}
+
+func isDirectNavigation(r *http.Request) bool {
+	site := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+	if site == "" {
+		// Non-browser clients and older browsers do not send Fetch Metadata;
+		// they still need a valid cookie, so keep them allowed.
+		return false
+	}
+	return site != "same-origin"
 }
 
 func (h *handler) joinUpstream(path, rawPath, rawQuery string) *url.URL {

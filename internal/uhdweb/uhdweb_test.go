@@ -401,6 +401,43 @@ func TestAccessTokenGate(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("token prefix extension status = %d, want 403", rec.Code)
 	}
+
+	// 8. token path with an existing cookie still redirects (never proxies the token path)
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "https://uhd.test/"+token+"/stream", nil)
+	req.AddCookie(cookies[0])
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/stream" {
+		t.Fatalf("authorized token path status=%d location=%q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// 9. direct address-bar navigation to / is rejected even with a valid cookie;
+	// same-origin reloads/navigation remain allowed.
+	navReq := func(site string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "https://uhd.test/", nil)
+		req.AddCookie(cookies[0])
+		req.Header.Set("Accept", "text/html")
+		req.Header.Set("Sec-Fetch-Mode", "navigate")
+		req.Header.Set("Sec-Fetch-Dest", "document")
+		if site != "" {
+			req.Header.Set("Sec-Fetch-Site", site)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := navReq("none"); rec.Code != http.StatusForbidden {
+		t.Fatalf("direct navigation with cookie status = %d, want 403", rec.Code)
+	}
+	if rec := navReq("cross-site"); rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-site navigation with cookie status = %d, want 403", rec.Code)
+	}
+	if rec := navReq("same-origin"); rec.Code != http.StatusOK {
+		t.Fatalf("same-origin navigation with cookie status = %d, want 200", rec.Code)
+	}
+	if rec := navReq(""); rec.Code != http.StatusOK {
+		t.Fatalf("old browser navigation with cookie status = %d, want 200", rec.Code)
+	}
 }
 
 func TestRedactGateTokenInURI(t *testing.T) {
