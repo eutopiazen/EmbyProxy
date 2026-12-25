@@ -137,3 +137,34 @@ func unsetEnvForTest(t *testing.T, key string) {
 		_ = os.Unsetenv(key)
 	})
 }
+
+func TestMainTLSConfig(t *testing.T) {
+	t.Run("both set", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		t.Setenv("TLS_CERT_FILE", "/tmp/fullchain.pem")
+		t.Setenv("TLS_KEY_FILE", "/tmp/privkey.pem")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.TLSCertFile != "/tmp/fullchain.pem" || cfg.TLSKeyFile != "/tmp/privkey.pem" {
+			t.Fatalf("tls paths = %q, %q", cfg.TLSCertFile, cfg.TLSKeyFile)
+		}
+	})
+	t.Run("cert without key", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		t.Setenv("TLS_CERT_FILE", "/tmp/fullchain.pem")
+		unsetEnvForTest(t, "TLS_KEY_FILE")
+		if _, err := Load(); err == nil {
+			t.Fatalf("Load() succeeded, want error")
+		}
+	})
+	t.Run("key without cert", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		unsetEnvForTest(t, "TLS_CERT_FILE")
+		t.Setenv("TLS_KEY_FILE", "/tmp/privkey.pem")
+		if _, err := Load(); err == nil {
+			t.Fatalf("Load() succeeded, want error")
+		}
+	})
+}

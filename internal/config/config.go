@@ -27,6 +27,8 @@ type Config struct {
 	AdminToken       string
 	Admin2FADisabled bool
 	Defaults         Defaults
+	TLSCertFile      string
+	TLSKeyFile       string
 	UHDProxy         UHDProxyConfig
 }
 
@@ -66,6 +68,8 @@ func Load() (Config, error) {
 		Port:             envInt("PORT", 8787),
 		AdminToken:       os.Getenv("ADMIN_TOKEN"),
 		Admin2FADisabled: envBool("ADMIN_2FA_DISABLED", false),
+		TLSCertFile:      envStringNonEmpty("TLS_CERT_FILE", ""),
+		TLSKeyFile:       envStringNonEmpty("TLS_KEY_FILE", ""),
 		Defaults: Defaults{
 			CacheTTL:           10000,
 			ListCacheTTL:       180000,
@@ -75,6 +79,9 @@ func Load() (Config, error) {
 			StaticCacheTTL:     604800,
 			ProgressThrottleMS: 1200,
 		},
+	}
+	if err := validateMainTLSConfig(cfg); err != nil {
+		return Config{}, err
 	}
 	uhdProxy, err := loadUHDProxyConfig()
 	if err != nil {
@@ -101,6 +108,13 @@ func loadUHDProxyConfig() (UHDProxyConfig, error) {
 		return UHDProxyConfig{}, fmt.Errorf("UHD_PROXY_TLS_CERT and UHD_PROXY_TLS_KEY must both be set or both be empty")
 	}
 	return cfg, nil
+}
+
+func validateMainTLSConfig(cfg Config) error {
+	if (cfg.TLSCertFile == "") != (cfg.TLSKeyFile == "") {
+		return fmt.Errorf("TLS_CERT_FILE and TLS_KEY_FILE must both be set or both be empty")
+	}
+	return nil
 }
 
 func envStringNonEmpty(key, fallback string) string {

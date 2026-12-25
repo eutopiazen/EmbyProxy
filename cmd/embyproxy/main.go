@@ -92,10 +92,16 @@ func main() {
 			stop()
 			return
 		}
-		log.Info("startup", "server listening", map[string]any{"event": "serverListening", "addr": cfg.Addr(), "db": cfg.DBPath})
+		log.Info("startup", "server listening", map[string]any{"event": "serverListening", "addr": cfg.Addr(), "db": cfg.DBPath, "tls": cfg.TLSCertFile != ""})
 		logIdentityProfiles(log, ids)
-		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Error("startup", "server failed", map[string]any{"event": "serverFailed", "error": err.Error()})
+		var serveErr error
+		if cfg.TLSCertFile != "" {
+			serveErr = server.ServeTLS(listener, cfg.TLSCertFile, cfg.TLSKeyFile)
+		} else {
+			serveErr = server.Serve(listener)
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			log.Error("startup", "server failed", map[string]any{"event": "serverFailed", "error": serveErr.Error()})
 			stop()
 		}
 	}()

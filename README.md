@@ -108,6 +108,8 @@ ADMIN_TOKEN=用于访问面板的管理密钥
 | `PORT` | `8787` | HTTP 服务监听端口，程序默认绑定 `0.0.0.0` |
 | `DB_PATH` | `./data/proxy.db` | SQLite 数据库路径 |
 | `SERVER_NAME` | 空 | 抓包日志文件名中的部署服务器名称；不设置时文件名不加后缀 |
+| `TLS_CERT_FILE` | 空 | 主服务 HTTPS 证书链文件路径；与 `TLS_KEY_FILE` 同时填写或同时留空，留空时按 HTTP 监听 |
+| `TLS_KEY_FILE` | 空 | 主服务 HTTPS 私钥文件路径 |
 
 Docker 运行时建议把 `/app/data` 挂载到宿主机目录，避免容器删除后丢失数据库。
 
