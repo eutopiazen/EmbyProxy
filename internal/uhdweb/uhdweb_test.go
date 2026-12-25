@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -517,14 +518,14 @@ func TestBasicAuthGate(t *testing.T) {
 		t.Fatalf("newHandler() error = %v", err)
 	}
 
-	// 1. no credentials -> 401 Basic challenge, upstream untouched
+	// 1. no credentials, non-navigation request -> 401 JSON, upstream untouched
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://uhd.test/stream", nil))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("no auth status = %d, want 401", rec.Code)
 	}
-	if got := rec.Header().Get("WWW-Authenticate"); !strings.HasPrefix(got, "Basic ") {
-		t.Fatalf("WWW-Authenticate = %q, want Basic challenge", got)
+	if got := rec.Header().Get("WWW-Authenticate"); got != "" {
+		t.Fatalf("WWW-Authenticate = %q, want empty (custom login page instead of native dialog)", got)
 	}
 	if upstreamHits != 0 {
 		t.Fatalf("upstream hits = %d, want 0", upstreamHits)
@@ -607,6 +608,117 @@ func TestBasicAuthGate(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("bad cookie status = %d, want 401", rec.Code)
+	}
+}
+
+func TestLoginPageFlow(t *testing.T) {
+	const (
+		user = "uhd"
+		pass = "test-pass-123456"
+	)
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "app")
+	}))
+	defer upstream.Close()
+	cfg := config.UHDProxyConfig{
+		Enabled:             true,
+		Hosts:               []string{"uhd.test"},
+		Upstream:            upstream.URL,
+		AllowedLineSuffixes: []string{"uhdnow.com"},
+		AuthUser:            user,
+		AuthPass:            pass,
+	}
+	h, err := newHandler(cfg, logging.New("silent", false), testTransport())
+	if err != nil {
+		t.Fatalf("newHandler() error = %v", err)
+	}
+
+	navigation := func(target string) *http.Request {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.Header.Set("Accept", "text/html")
+		req.Header.Set("Sec-Fetch-Mode", "navigate")
+		req.Header.Set("Sec-Fetch-Dest", "document")
+		req.Header.Set("Sec-Fetch-Site", "none")
+		return req
+	}
+
+	// browser navigation without cookie -> built-in login page redirect
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, navigation("https://uhd.test/stream?x=1"))
+	if rec.Code != http.StatusFound {
+		t.Fatalf("nav redirect status = %d, want 302", rec.Code)
+	}
+	wantLoc := loginPath + "?next=" + url.QueryEscape("/stream?x=1")
+	if got := rec.Header().Get("Location"); got != wantLoc {
+		t.Fatalf("login redirect = %q, want %q", got, wantLoc)
+	}
+
+	// login page itself is served without auth
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://uhd.test"+wantLoc, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login page status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{`name="username"`, `name="password"`, `name="next"`, `action="` + loginPath + `"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("login page missing %q", want)
+		}
+	}
+	if strings.Contains(rec.Header().Get("Content-Security-Policy"), "script-src") {
+		t.Fatalf("unexpected script-src in CSP")
+	}
+
+	// wrong password -> 401 page with error, no gate cookie
+	form := url.Values{"username": {user}, "password": {"wrong"}, "next": {"/stream?x=1"}}
+	req := httptest.NewRequest(http.MethodPost, "https://uhd.test"+loginPath, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "用户名或密码错误") {
+		t.Fatalf("wrong login status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == gateCookieName {
+			t.Fatalf("wrong login set gate cookie")
+		}
+	}
+
+	// correct login -> 303 to next with gate cookie
+	form.Set("password", pass)
+	req = httptest.NewRequest(http.MethodPost, "https://uhd.test"+loginPath, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/stream?x=1" {
+		t.Fatalf("login status=%d location=%q", rec.Code, rec.Header().Get("Location"))
+	}
+	var gate *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == gateCookieName {
+			gate = c
+		}
+	}
+	if gate == nil || gate.Value == "" {
+		t.Fatalf("login did not set gate cookie")
+	}
+
+	// now the original navigation works
+	req = navigation("https://uhd.test/stream?x=1")
+	req.AddCookie(gate)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "app" {
+		t.Fatalf("post-login nav status=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	// open redirect attempts fall back to /stream; logged-in login page redirects too
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "https://uhd.test"+loginPath+"?next="+url.QueryEscape("//evil.example/x"), nil)
+	req.AddCookie(gate)
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != loginDefaultNext {
+		t.Fatalf("open redirect guard status=%d location=%q", rec.Code, rec.Header().Get("Location"))
 	}
 }
 

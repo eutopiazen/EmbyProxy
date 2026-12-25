@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -52,6 +53,8 @@ const (
 	entryCookieAge   = 60
 	gateHeaderName   = "X-UHD-Token"
 	gateRedirectPath = "/stream"
+	loginPath        = "/__uhdproxy/login"
+	loginDefaultNext = "/stream"
 )
 
 var (
@@ -255,7 +258,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.authUser != "" {
-		if !h.basicAuthorized(w, r) {
+		if h.handleBasicAuth(w, r) {
 			return
 		}
 	} else if h.accessToken != "" {
@@ -351,23 +354,133 @@ func deriveCookieValue(token, label string) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-func (h *handler) basicAuthorized(w http.ResponseWriter, r *http.Request) bool {
-	if cookie, err := r.Cookie(gateCookieName); err == nil {
-		if subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(h.gateCookieValue)) == 1 {
-			return true
-		}
+// handleBasicAuth returns true when it already wrote a response (login page,
+// redirect or 401), and false when the request is authenticated and may be
+// proxied. Browser page navigations without credentials go to the built-in
+// login page so browsers/webviews that suppress HTTP Basic dialogs still work;
+// scripts can keep using a Basic Authorization header.
+func (h *handler) handleBasicAuth(w http.ResponseWriter, r *http.Request) bool {
+	if r.URL.Path == loginPath {
+		h.handleLogin(w, r)
+		return true
 	}
-	if user, pass, ok := r.BasicAuth(); ok {
-		userOK := subtle.ConstantTimeCompare([]byte(user), []byte(h.authUser)) == 1
-		passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(h.authPass)) == 1
-		if userOK && passOK {
-			h.setGateCookie(w, r)
-			return true
-		}
+	if h.gateCookieValid(r) {
+		return false
 	}
-	w.Header().Set("WWW-Authenticate", `Basic realm="UHDNow", charset="UTF-8"`)
+	if user, pass, ok := r.BasicAuth(); ok && h.credentialsValid(user, pass) {
+		h.setGateCookie(w, r)
+		return false
+	}
+	if isNavigationRequest(r) {
+		next := safeNextPath(r.URL.RequestURI())
+		target := loginPath + "?next=" + url.QueryEscape(next)
+		w.Header().Set("Cache-Control", "no-store")
+		http.Redirect(w, r, target, http.StatusFound)
+		return true
+	}
 	writeJSONError(w, http.StatusUnauthorized, "authentication required")
-	return false
+	return true
+}
+
+func (h *handler) gateCookieValid(r *http.Request) bool {
+	cookie, err := r.Cookie(gateCookieName)
+	return err == nil && subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(h.gateCookieValue)) == 1
+}
+
+func (h *handler) credentialsValid(user, pass string) bool {
+	userOK := subtle.ConstantTimeCompare([]byte(user), []byte(h.authUser)) == 1
+	passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(h.authPass)) == 1
+	return userOK && passOK
+}
+
+func (h *handler) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		if h.gateCookieValid(r) {
+			w.Header().Set("Cache-Control", "no-store")
+			http.Redirect(w, r, safeNextPath(r.URL.Query().Get("next")), http.StatusFound)
+			return
+		}
+		h.serveLoginPage(w, r, r.URL.Query().Get("next"), http.StatusOK, "")
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "GET, HEAD, POST")
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		h.serveLoginPage(w, r, "", http.StatusBadRequest, "请求格式不正确")
+		return
+	}
+	next := safeNextPath(r.PostForm.Get("next"))
+	if !h.credentialsValid(r.PostForm.Get("username"), r.PostForm.Get("password")) {
+		h.serveLoginPage(w, r, next, http.StatusUnauthorized, "用户名或密码错误")
+		return
+	}
+	h.setGateCookie(w, r)
+	w.Header().Set("Cache-Control", "no-store")
+	http.Redirect(w, r, next, http.StatusSeeOther)
+}
+
+func (h *handler) serveLoginPage(w http.ResponseWriter, r *http.Request, next string, status int, errMsg string) {
+	next = safeNextPath(next)
+	errHTML := ""
+	if errMsg != "" {
+		errHTML = `<p class="err">` + html.EscapeString(errMsg) + `</p>`
+	}
+	page := `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>UHDNow 访问验证</title>
+<style>
+:root{color-scheme:dark light}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0c0d0f;color:#f3f4f6;font:15px/1.5 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+main{width:min(360px,calc(100vw - 32px));padding:28px 24px;border:1px solid #2a2d33;border-radius:16px;background:#15171b;box-shadow:0 12px 40px rgba(0,0,0,.35)}
+h1{margin:0 0 4px;font-size:20px;font-weight:650}
+p.sub{margin:0 0 18px;color:#9ca3af;font-size:13px}
+label{display:block;margin:12px 0;font-size:13px;color:#c7cbd1}
+input{width:100%;margin-top:6px;padding:10px 12px;border:1px solid #333842;border-radius:10px;background:#0f1114;color:#f3f4f6;font-size:15px;outline:none}
+input:focus{border-color:#6366f1}
+button{width:100%;margin-top:14px;padding:11px;border:0;border-radius:10px;background:#6366f1;color:#fff;font-size:15px;font-weight:600;cursor:pointer}
+button:hover{background:#5558e8}
+.err{margin:0 0 8px;padding:8px 10px;border-radius:8px;background:rgba(239,68,68,.14);color:#fca5a5;font-size:13px}
+</style></head>
+<body><main>
+<h1>UHDNow</h1>
+<p class="sub">请输入访问账号和密码</p>
+` + errHTML + `<form method="post" action="` + loginPath + `">
+<input type="hidden" name="next" value="` + html.EscapeString(next) + `">
+<label>用户名<input name="username" type="text" autocomplete="username" autocapitalize="off" spellcheck="false" required autofocus></label>
+<label>密码<input name="password" type="password" autocomplete="current-password" required></label>
+<button type="submit">进入</button>
+</form>
+</main></body></html>
+`
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+	w.WriteHeader(status)
+	if r.Method != http.MethodHead {
+		_, _ = io.WriteString(w, page)
+	}
+}
+
+func safeNextPath(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") || strings.ContainsAny(raw, "\r\n\\") {
+		return loginDefaultNext
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.IsAbs() || u.Host != "" {
+		return loginDefaultNext
+	}
+	if u.Path == loginPath || strings.HasPrefix(u.Path, "/__uhdproxy/") {
+		return loginDefaultNext
+	}
+	return raw
 }
 
 func (h *handler) authorized(r *http.Request) bool {
