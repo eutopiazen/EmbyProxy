@@ -17,6 +17,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -42,9 +45,17 @@ const (
 	maxJSONRewriteBytes = 8 << 20
 	defaultReadTimeout  = 30 * time.Second
 	defaultIdleTimeout  = 120 * time.Second
+
+	gateCookieName   = "uhd_gate"
+	gateCookieMaxAge = 90 * 24 * 60 * 60
+	gateHeaderName   = "X-UHD-Token"
+	gateRedirectPath = "/stream"
 )
 
-var tokenQueryPattern = regexp.MustCompile(`(?i)([?&]token=)[^&]*`)
+var (
+	tokenQueryPattern = regexp.MustCompile(`(?i)([?&]token=)[^&]*`)
+	accessTokenRE     = regexp.MustCompile(`^[A-Za-z0-9_-]{16,128}$`)
+)
 
 type routeKey struct{}
 
@@ -56,13 +67,15 @@ type routeInfo struct {
 }
 
 type handler struct {
-	cfg            config.UHDProxyConfig
-	log            *logging.Logger
-	hosts          map[string]struct{}
-	suffixes       []string
-	upstream       *url.URL
-	upstreamOrigin string
-	proxy          *httputil.ReverseProxy
+	cfg             config.UHDProxyConfig
+	log             *logging.Logger
+	hosts           map[string]struct{}
+	suffixes        []string
+	upstream        *url.URL
+	upstreamOrigin  string
+	accessToken     string
+	gateCookieValue string
+	proxy           *httputil.ReverseProxy
 }
 
 // Server is the standalone HTTP(S) server hosting the UHDNow web proxy.
@@ -98,6 +111,9 @@ func (s *Server) Handler() http.Handler { return s.handler }
 
 // ListenAndServe binds cfg.Addr and serves until the server is shut down.
 func (s *Server) ListenAndServe() error {
+	if strings.TrimSpace(s.cfg.Addr) == "" {
+		return errors.New("UHD_PROXY_ADDR is required for a standalone listener")
+	}
 	ln, err := net.Listen("tcp", s.cfg.Addr)
 	if err != nil {
 		return err
@@ -130,9 +146,6 @@ func newTransport() http.RoundTripper {
 }
 
 func newHandler(cfg config.UHDProxyConfig, log *logging.Logger, transport http.RoundTripper) (*handler, error) {
-	if strings.TrimSpace(cfg.Addr) == "" {
-		cfg.Addr = ":8443"
-	}
 	if strings.TrimSpace(cfg.Upstream) == "" {
 		cfg.Upstream = "https://www.uhdnow.com"
 	}
@@ -163,13 +176,26 @@ func newHandler(cfg config.UHDProxyConfig, log *logging.Logger, transport http.R
 		return nil, errors.New("UHD_PROXY_ALLOWED_LINE_SUFFIXES must contain at least one suffix")
 	}
 
+	accessToken := strings.TrimSpace(cfg.AccessToken)
+	gateCookieValue := ""
+	if accessToken != "" {
+		if !accessTokenRE.MatchString(accessToken) {
+			return nil, errors.New("UHD_PROXY_ACCESS_TOKEN must be 16-128 characters of [A-Za-z0-9_-]")
+		}
+		mac := hmac.New(sha256.New, []byte(accessToken))
+		_, _ = mac.Write([]byte("uhd-gate-v1"))
+		gateCookieValue = base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	}
+
 	h := &handler{
-		cfg:            cfg,
-		log:            log,
-		hosts:          hosts,
-		suffixes:       suffixes,
-		upstream:       upstream,
-		upstreamOrigin: upstream.Scheme + "://" + strings.ToLower(upstream.Host),
+		cfg:             cfg,
+		log:             log,
+		hosts:           hosts,
+		suffixes:        suffixes,
+		upstream:        upstream,
+		upstreamOrigin:  upstream.Scheme + "://" + strings.ToLower(upstream.Host),
+		accessToken:     accessToken,
+		gateCookieValue: gateCookieValue,
 	}
 	h.proxy = &httputil.ReverseProxy{
 		Rewrite:        h.rewrite,
@@ -204,6 +230,24 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	if _, ok := h.hosts[normalizeHost(r.Host)]; !ok {
 		writeJSONError(w, http.StatusMisdirectedRequest, "misdirected")
+		return
+	}
+	if h.accessToken != "" && !h.authorized(r) {
+		rest, ok := h.gatePath(r.URL.Path)
+		if !ok {
+			writeJSONError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		h.setGateCookie(w, r)
+		target := rest
+		if target == "" || target == "/" {
+			target = gateRedirectPath
+		}
+		if r.URL.RawQuery != "" {
+			target += "?" + r.URL.RawQuery
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		http.Redirect(w, r, target, http.StatusFound)
 		return
 	}
 	if r.URL.Path == healthPath {
@@ -253,12 +297,71 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"event":   "requestFinished",
 			"mode":    "uhdweb",
 			"method":  r.Method,
-			"uri":     redactURI(r.URL.RequestURI()),
+			"uri":     h.redactURI(r.URL.RequestURI()),
 			"status":  status,
 			"bytes":   rec.bytes,
 			"totalMs": time.Since(started).Milliseconds(),
 			"ip":      remoteIP(r.RemoteAddr),
 		})
+	}
+}
+
+func (h *handler) authorized(r *http.Request) bool {
+	if cookie, err := r.Cookie(gateCookieName); err == nil {
+		if subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(h.gateCookieValue)) == 1 {
+			return true
+		}
+	}
+	if token := r.Header.Get(gateHeaderName); token != "" {
+		if subtle.ConstantTimeCompare([]byte(token), []byte(h.accessToken)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *handler) gatePath(path string) (string, bool) {
+	prefix := "/" + h.accessToken
+	if path == prefix {
+		return "", true
+	}
+	if strings.HasPrefix(path, prefix+"/") {
+		return path[len(prefix):], true
+	}
+	return "", false
+}
+
+func (h *handler) setGateCookie(w http.ResponseWriter, r *http.Request) {
+	secure := r.TLS != nil
+	if !secure {
+		if proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); strings.EqualFold(proto, "https") {
+			secure = true
+		}
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     gateCookieName,
+		Value:    h.gateCookieValue,
+		Path:     "/",
+		MaxAge:   gateCookieMaxAge,
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (h *handler) redactURI(uri string) string {
+	uri = redactURI(uri)
+	if h.accessToken == "" {
+		return uri
+	}
+	prefix := "/" + h.accessToken
+	switch {
+	case uri == prefix:
+		return "/<gate>"
+	case strings.HasPrefix(uri, prefix+"/"), strings.HasPrefix(uri, prefix+"?"):
+		return "/<gate>" + uri[len(prefix):]
+	default:
+		return uri
 	}
 }
 
@@ -492,13 +595,35 @@ func (h *handler) handleProxyError(w http.ResponseWriter, r *http.Request, err e
 		h.log.Warn("uhdweb", "upstream request failed", map[string]any{
 			"event":  "uhdWebUpstreamFailed",
 			"method": r.Method,
-			"uri":    redactURI(r.URL.RequestURI()),
+			"uri":    h.redactURI(r.URL.RequestURI()),
 			"error":  err.Error(),
 		})
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusBadGateway)
 	_, _ = w.Write([]byte(`{"error":"upstream unreachable"}`))
+}
+
+// NewHandler builds the UHD proxy HTTP handler for embedding in another server.
+func NewHandler(cfg config.UHDProxyConfig, log *logging.Logger) (http.Handler, error) {
+	return newHandler(cfg, log, newTransport())
+}
+
+// WrapHosts returns a handler that sends requests whose Host matches
+// cfg.Hosts to the UHD proxy and everything else to next. It lets the UHD
+// frontend share the main server's HTTP(S) listener and port.
+func WrapHosts(cfg config.UHDProxyConfig, log *logging.Logger, next http.Handler) (http.Handler, error) {
+	h, err := newHandler(cfg, log, newTransport())
+	if err != nil {
+		return nil, err
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := h.hosts[normalizeHost(r.Host)]; ok {
+			h.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	}), nil
 }
 
 func writeJSONError(w http.ResponseWriter, status int, message string) {

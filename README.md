@@ -131,17 +131,29 @@ Docker 运行时建议把 `/app/data` 挂载到宿主机目录，避免容器删
 
 工作方式：
 
+- 默认复用主服务监听端口，按 Host 分流：请求 Host 命中 `UHD_PROXY_HOSTS` 时交给 UHD 网页代理，其余请求仍走 EmbyProxy 的管理界面与 Emby 节点，不需要额外占用 443 等端口。
+- 也可以设置 `UHD_PROXY_ADDR`（如 `:8443`）让 UHD 反代单独监听一个 HTTP(S) 端口，此时按该独立的 `UHD_PROXY_TLS_CERT`/`UHD_PROXY_TLS_KEY` 决定是否启用 TLS。
 - 普通请求转发到 `UHD_PROXY_UPSTREAM`（默认 `https://www.uhdnow.com`）。
 - 改写 `/api/v1/stream/playback/domains`、`/api/v1/subscriptions/domains` 返回项里的 `domain`，以及 `.../domains/{id}/resolve` 返回里的 `data.domain`，统一指向本代理的 `/__line/<base64url(上游源站)>/` 前缀。
 - `/__line/...` 请求转发到对应播放源站，仅允许 `https://` 且主机名命中 `UHD_PROXY_ALLOWED_LINE_SUFFIXES` 的域名，避免成为开放代理。
 - 透传 Range/206、字幕、WASM 与 WebSocket 升级；转发前统一向源站要求未压缩响应，并改写 Origin/Referer/Location 及去掉上游 Cookie 的 Domain 属性。
+- 设置 `UHD_PROXY_ACCESS_TOKEN` 后启用访问令牌：首次访问 `https://<代理域名>:<端口>/<令牌>` 或 `/<令牌>/任意路径`，服务端校验后写入 90 天有效期的 HttpOnly Cookie 并重定向到 `/<路径>`（裸令牌跳转到 `/stream`）；之后同一浏览器可直接使用。没有有效 Cookie 的请求返回 403；脚本请求也可用请求头 `X-UHD-Token: <令牌>` 通过校验。
 
-配置示例（在原有 `.env` 基础上追加）：
+配置示例（共享主服务的 9090 端口，不占用 443）：
 
 ```env
 UHD_PROXY_ENABLED=true
-UHD_PROXY_ADDR=:443
 UHD_PROXY_HOSTS=uhd.example.com
+UHD_PROXY_ACCESS_TOKEN=请填写至少16位的随机令牌
+```
+
+独立端口示例（可选）：
+
+```env
+UHD_PROXY_ENABLED=true
+UHD_PROXY_ADDR=:8443
+UHD_PROXY_HOSTS=uhd.example.com
+UHD_PROXY_ACCESS_TOKEN=请填写至少16位的随机令牌
 UHD_PROXY_TLS_CERT=/path/to/fullchain.pem
 UHD_PROXY_TLS_KEY=/path/to/privkey.pem
 ```
@@ -149,18 +161,19 @@ UHD_PROXY_TLS_KEY=/path/to/privkey.pem
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `UHD_PROXY_ENABLED` | `false` | 是否启用 UHDNow 网页反代 |
-| `UHD_PROXY_ADDR` | `:8443` | 独立监听地址与端口；配 TLS 时用 `:443` 之类 |
+| `UHD_PROXY_ADDR` | 空 | 留空表示复用主服务端口按 Host 分流（使用主服务的 TLS 配置）；填如 `:8443` 则 UHD 反代独立监听该地址 |
 | `UHD_PROXY_HOSTS` | 无 | 允许访问的代理主机名，英文逗号分隔；启用时必填 |
 | `UHD_PROXY_UPSTREAM` | `https://www.uhdnow.com` | 网页与接口源站 |
 | `UHD_PROXY_ALLOWED_LINE_SUFFIXES` | `.uhdnow.com` | 允许的播放线路域名后缀，英文逗号分隔，同时匹配后缀本身及其子域 |
-| `UHD_PROXY_TLS_CERT` | 空 | TLS 证书链文件绝对路径；与下项必须同时填写或同时留空 |
-| `UHD_PROXY_TLS_KEY` | 空 | TLS 私钥文件绝对路径 |
+| `UHD_PROXY_ACCESS_TOKEN` | 空 | 访问令牌（16~128 位 `A-Za-z0-9_-`）；留空则不启用访问校验，任何人都能访问代理 |
+| `UHD_PROXY_TLS_CERT` | 空 | 仅独立监听模式使用：TLS 证书链文件绝对路径；与下项必须同时填写或同时留空 |
+| `UHD_PROXY_TLS_KEY` | 空 | 仅独立监听模式使用：TLS 私钥文件绝对路径 |
 
 说明：
 
-- 入口使用独立端口/域名，不占用 Emby 节点路径，也不要求 SPA 支持子路径（网页资源固定在根路径 `/assets`、`/wasm`）。
-- 健康检查：`GET /__uhdproxy/health` 返回 `{"ok":true}`，可用于探活。
-- 该代理不保存登录态，用户需在代理域名下重新登录 UHDNow；Passkey 登录因 RP ID 绑定原域名不可用，账号密码 + TOTP 正常。
+- 共享模式不要求 SPA 支持子路径（网页资源固定在根路径 `/assets`、`/wasm`），而是靠独立域名（`UHD_PROXY_HOSTS`）区分；访问时域名端口要用主服务端口（例如 `https://uhd.example.com:9090`）。
+- 健康检查：`GET /__uhdproxy/health` 返回 `{"ok":true}`，启用访问令牌后同样需要 Cookie 或 `X-UHD-Token`。
+- 该代理不保存登录态，用户需在代理域名端口下重新登录 UHDNow；Passkey 登录因 RP ID 绑定原域名不可用，账号密码 + TOTP 正常。
 - 证书续期（如 Let's Encrypt / acme.sh）后需重启本程序，新的证书才会生效。
 
 ## 多实例同步

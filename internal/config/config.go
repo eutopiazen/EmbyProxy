@@ -42,6 +42,7 @@ type UHDProxyConfig struct {
 	AllowedLineSuffixes []string
 	TLSCert             string
 	TLSKey              string
+	AccessToken         string
 }
 
 type ProxyEnv struct {
@@ -94,12 +95,13 @@ func Load() (Config, error) {
 func loadUHDProxyConfig() (UHDProxyConfig, error) {
 	cfg := UHDProxyConfig{
 		Enabled:             envBool("UHD_PROXY_ENABLED", false),
-		Addr:                envStringNonEmpty("UHD_PROXY_ADDR", ":8443"),
+		Addr:                envStringNonEmpty("UHD_PROXY_ADDR", ""),
 		Hosts:               envList("UHD_PROXY_HOSTS", nil),
 		Upstream:            envStringNonEmpty("UHD_PROXY_UPSTREAM", "https://www.uhdnow.com"),
 		AllowedLineSuffixes: envListNonEmpty("UHD_PROXY_ALLOWED_LINE_SUFFIXES", []string{".uhdnow.com"}),
 		TLSCert:             strings.TrimSpace(os.Getenv("UHD_PROXY_TLS_CERT")),
 		TLSKey:              strings.TrimSpace(os.Getenv("UHD_PROXY_TLS_KEY")),
+		AccessToken:         strings.TrimSpace(os.Getenv("UHD_PROXY_ACCESS_TOKEN")),
 	}
 	if cfg.Enabled && len(cfg.Hosts) == 0 {
 		return UHDProxyConfig{}, fmt.Errorf("UHD_PROXY_HOSTS is required when UHD_PROXY_ENABLED=true")

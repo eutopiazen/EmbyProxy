@@ -68,8 +68,8 @@ func TestUHDProxyConfigDefaults(t *testing.T) {
 	if !cfg.UHDProxy.Enabled {
 		t.Fatalf("UHDProxy.Enabled = false, want true")
 	}
-	if cfg.UHDProxy.Addr != ":8443" {
-		t.Fatalf("UHDProxy.Addr = %q, want :8443", cfg.UHDProxy.Addr)
+	if cfg.UHDProxy.Addr != "" {
+		t.Fatalf("UHDProxy.Addr = %q, want empty (shared main listener)", cfg.UHDProxy.Addr)
 	}
 	if cfg.UHDProxy.Upstream != "https://www.uhdnow.com" {
 		t.Fatalf("UHDProxy.Upstream = %q", cfg.UHDProxy.Upstream)
@@ -82,7 +82,7 @@ func TestUHDProxyConfigDefaults(t *testing.T) {
 func TestUHDProxyConfigDefaultsWhenUnset(t *testing.T) {
 	t.Chdir(t.TempDir())
 	t.Setenv("UHD_PROXY_ENABLED", "false")
-	for _, key := range []string{"UHD_PROXY_ADDR", "UHD_PROXY_UPSTREAM", "UHD_PROXY_ALLOWED_LINE_SUFFIXES", "UHD_PROXY_HOSTS", "UHD_PROXY_TLS_CERT", "UHD_PROXY_TLS_KEY"} {
+	for _, key := range []string{"UHD_PROXY_ADDR", "UHD_PROXY_UPSTREAM", "UHD_PROXY_ALLOWED_LINE_SUFFIXES", "UHD_PROXY_HOSTS", "UHD_PROXY_TLS_CERT", "UHD_PROXY_TLS_KEY", "UHD_PROXY_ACCESS_TOKEN"} {
 		t.Setenv(key, "")
 		// t.Setenv cannot unset, so remove explicitly and restore after test.
 		unsetEnvForTest(t, key)
@@ -94,7 +94,7 @@ func TestUHDProxyConfigDefaultsWhenUnset(t *testing.T) {
 	if cfg.UHDProxy.Enabled {
 		t.Fatalf("UHDProxy.Enabled = true, want false")
 	}
-	if cfg.UHDProxy.Addr != ":8443" || cfg.UHDProxy.Upstream != "https://www.uhdnow.com" {
+	if cfg.UHDProxy.Addr != "" || cfg.UHDProxy.Upstream != "https://www.uhdnow.com" {
 		t.Fatalf("unexpected defaults: %+v", cfg.UHDProxy)
 	}
 	if len(cfg.UHDProxy.AllowedLineSuffixes) != 1 || cfg.UHDProxy.AllowedLineSuffixes[0] != ".uhdnow.com" {
@@ -167,4 +167,18 @@ func TestMainTLSConfig(t *testing.T) {
 			t.Fatalf("Load() succeeded, want error")
 		}
 	})
+}
+
+func TestUHDProxyAccessTokenParsed(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("UHD_PROXY_ENABLED", "true")
+	t.Setenv("UHD_PROXY_HOSTS", "uhd.example.com")
+	t.Setenv("UHD_PROXY_ACCESS_TOKEN", "  token_0123456789abcdef  ")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.UHDProxy.AccessToken != "token_0123456789abcdef" {
+		t.Fatalf("AccessToken = %q", cfg.UHDProxy.AccessToken)
+	}
 }

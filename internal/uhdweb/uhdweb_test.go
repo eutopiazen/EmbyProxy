@@ -300,12 +300,169 @@ func TestUpstreamUnreachableReturns502(t *testing.T) {
 	}
 }
 
+func TestAccessTokenGate(t *testing.T) {
+	const token = "0123456789abcdef0123456789abcdef"
+	var upstreamHits int
+	var lastPath string
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		lastPath = r.URL.Path
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "upstream-ok")
+	}))
+	defer upstream.Close()
+
+	cfg := config.UHDProxyConfig{
+		Enabled:             true,
+		Hosts:               []string{"uhd.test"},
+		Upstream:            upstream.URL,
+		AllowedLineSuffixes: []string{"uhdnow.com"},
+		AccessToken:         token,
+	}
+	h, err := newHandler(cfg, logging.New("silent", false), testTransport())
+	if err != nil {
+		t.Fatalf("newHandler() error = %v", err)
+	}
+
+	// 1. no token/cookie -> 403
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://uhd.test/stream", nil))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("without token status = %d, want 403", rec.Code)
+	}
+	if upstreamHits != 0 {
+		t.Fatalf("upstream hits = %d, want 0", upstreamHits)
+	}
+
+	// 2. token-prefixed path sets cookie and redirects to the rest path
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://uhd.test/"+token+"/stream?x=1", nil))
+	if rec.Code != http.StatusFound {
+		t.Fatalf("gate visit status = %d, want 302", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "/stream?x=1" {
+		t.Fatalf("gate redirect Location = %q, want /stream?x=1", loc)
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 1 || cookies[0].Name != gateCookieName || cookies[0].Value == "" {
+		t.Fatalf("gate cookies = %v", cookies)
+	}
+	if !cookies[0].HttpOnly || !cookies[0].Secure || cookies[0].Path != "/" || cookies[0].SameSite != http.SameSiteLaxMode {
+		t.Fatalf("gate cookie attrs = %+v", cookies[0])
+	}
+	if upstreamHits != 0 {
+		t.Fatalf("gate redirect should not hit upstream, hits = %d", upstreamHits)
+	}
+
+	// 3. cookie allows normal root-absolute requests
+	req := httptest.NewRequest(http.MethodGet, "https://uhd.test/stream", nil)
+	req.AddCookie(cookies[0])
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "upstream-ok" || lastPath != "/stream" {
+		t.Fatalf("with cookie status=%d body=%q path=%q", rec.Code, rec.Body.String(), lastPath)
+	}
+
+	// 4. wrong cookie -> 403
+	req = httptest.NewRequest(http.MethodGet, "https://uhd.test/stream", nil)
+	req.AddCookie(&http.Cookie{Name: gateCookieName, Value: "bad"})
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("bad cookie status = %d, want 403", rec.Code)
+	}
+
+	// 5. header token works for non-browser clients; wrong header rejected
+	req = httptest.NewRequest(http.MethodGet, "https://uhd.test/api/v1/ping", nil)
+	req.Header.Set(gateHeaderName, token)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("header token status = %d, want 200", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodGet, "https://uhd.test/api/v1/ping", nil)
+	req.Header.Set(gateHeaderName, token+"x")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("bad header token status = %d, want 403", rec.Code)
+	}
+
+	// 6. bare token path redirects to the web entry
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://uhd.test/"+token, nil))
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != gateRedirectPath {
+		t.Fatalf("bare token status=%d location=%q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// 7. token prefix must be a full path segment
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://uhd.test/"+token+"x/stream", nil))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("token prefix extension status = %d, want 403", rec.Code)
+	}
+}
+
+func TestRedactGateTokenInURI(t *testing.T) {
+	const token = "0123456789abcdef0123456789abcdef"
+	cfg := config.UHDProxyConfig{
+		Enabled:             true,
+		Hosts:               []string{"uhd.test"},
+		Upstream:            "https://www.uhdnow.com",
+		AllowedLineSuffixes: []string{"uhdnow.com"},
+		AccessToken:         token,
+	}
+	h, err := newHandler(cfg, logging.New("silent", false), testTransport())
+	if err != nil {
+		t.Fatalf("newHandler() error = %v", err)
+	}
+	if got, want := h.redactURI("/"+token+"/stream?token=abc"), "/<gate>/stream?token=***"; got != want {
+		t.Fatalf("redactURI = %q, want %q", got, want)
+	}
+	if got, want := h.redactURI("/"+token), "/<gate>"; got != want {
+		t.Fatalf("redactURI bare = %q, want %q", got, want)
+	}
+}
+
+func TestWrapHostsDispatchesByHost(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "uhd")
+	}))
+	defer upstream.Close()
+
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "main")
+	})
+	cfg := config.UHDProxyConfig{
+		Enabled:             true,
+		Hosts:               []string{"uhd.test"},
+		Upstream:            upstream.URL,
+		AllowedLineSuffixes: []string{"uhdnow.com"},
+	}
+	wrapped, err := WrapHosts(cfg, logging.New("silent", false), next)
+	if err != nil {
+		t.Fatalf("WrapHosts() error = %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://uhd.test/stream", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "uhd" {
+		t.Fatalf("uhd host response = %d %q", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://panel.eutopiazen.de:9090/admin", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "main" {
+		t.Fatalf("main host response = %d %q", rec.Code, rec.Body.String())
+	}
+}
+
 func TestNewRejectsInvalidConfig(t *testing.T) {
 	log := logging.New("silent", false)
 	cases := map[string]config.UHDProxyConfig{
 		"bad upstream": {Hosts: []string{"uhd.test"}, Upstream: "ftp://example.com", AllowedLineSuffixes: []string{"uhdnow.com"}},
 		"no hosts":     {Upstream: "https://www.uhdnow.com", AllowedLineSuffixes: []string{"uhdnow.com"}},
 		"no suffixes":  {Hosts: []string{"uhd.test"}, Upstream: "https://www.uhdnow.com"},
+		"short token":  {Hosts: []string{"uhd.test"}, Upstream: "https://www.uhdnow.com", AllowedLineSuffixes: []string{"uhdnow.com"}, AccessToken: "short"},
 	}
 	for name, cfg := range cases {
 		t.Run(name, func(t *testing.T) {

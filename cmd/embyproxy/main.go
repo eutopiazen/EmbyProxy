@@ -84,6 +84,21 @@ func main() {
 	handler = capture.New(cfg, store, log).Middleware(handler)
 	handler = requestMiddleware(log, store, handler)
 
+	if cfg.UHDProxy.Enabled && strings.TrimSpace(cfg.UHDProxy.Addr) == "" {
+		wrapped, err := uhdweb.WrapHosts(cfg.UHDProxy, log, handler)
+		if err != nil {
+			log.Error("startup", "uhd web proxy config invalid", map[string]any{"event": "uhdWebProxyConfigInvalid", "error": err.Error()})
+			os.Exit(1)
+		}
+		handler = wrapped
+		log.Info("startup", "uhd web proxy mounted on main listener", map[string]any{
+			"event":    "uhdWebProxyMounted",
+			"hosts":    strings.Join(cfg.UHDProxy.Hosts, ","),
+			"upstream": cfg.UHDProxy.Upstream,
+			"token":    cfg.UHDProxy.AccessToken != "",
+		})
+	}
+
 	server := &http.Server{Addr: cfg.Addr(), Handler: handler}
 	go func() {
 		listener, err := net.Listen("tcp", cfg.Addr())
@@ -107,7 +122,7 @@ func main() {
 	}()
 
 	var uhdServer *uhdweb.Server
-	if cfg.UHDProxy.Enabled {
+	if cfg.UHDProxy.Enabled && strings.TrimSpace(cfg.UHDProxy.Addr) != "" {
 		uhdServer, err = uhdweb.New(cfg.UHDProxy, log)
 		if err != nil {
 			log.Error("startup", "uhd web proxy config invalid", map[string]any{"event": "uhdWebProxyConfigInvalid", "error": err.Error()})
