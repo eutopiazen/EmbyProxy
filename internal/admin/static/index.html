@@ -717,6 +717,10 @@ tr:last-child td{border-bottom:0}
           <input type="checkbox" id="f-directExternal"/>
           <label for="f-directExternal">直连外链（当播放上游返回 302 时，客户端直连视频流）</label>
         </div>
+        <div class="inline-check form-full">
+          <input type="checkbox" id="f-egressProxy"/>
+          <label for="f-egressProxy">通过出口代理访问（在「配置」中填写出口代理地址后生效）</label>
+        </div>
       </div>
 
       <div class="form-section collapse-section collapsed" onclick="toggleSection('keepSection',this)">保号提醒</div>
@@ -1054,6 +1058,17 @@ tr:last-child td{border-bottom:0}
               <div class="toggle-row">
                 <input type="checkbox" id="cfg-externalAllowAny"/>
                 <label for="cfg-externalAllowAny">允许任意外部连接（不推荐）</label>
+              </div>
+            </div>
+            <div class="config-field-card">
+              <div class="config-card-head">
+                <h4>节点出口代理</h4>
+                <span>Egress</span>
+              </div>
+              <div class="form-group">
+                <label for="cfg-egressProxyUrl">出口代理地址</label>
+                <input type="text" id="cfg-egressProxyUrl" placeholder="http://user:pass@proxy.example.com:8080"/>
+                <div class="form-hint">仅 HTTP/HTTPS 代理；在节点的「高级访问」中勾选「通过出口代理访问」后该节点走此代理，留空不使用</div>
               </div>
             </div>
           </div>
@@ -1833,6 +1848,7 @@ function nodeCard(n) {
       <span class="chip blue">${targets.length} 上游</span>
       ${n.secret?'<span class="chip warn">密钥</span>':'<span class="chip">公开</span>'}
       ${n.directExternal?'<span class="chip blue">302直连</span>':''}
+      ${n.egressProxy?'<span class="chip blue">出口代理</span>':''}
       ${n.renewDays?'<span class="chip ok">保号</span>':''}
       <span class="chip">${n.impersonate === false ? '透传' : '伪装：' + esc(identityLabel)}</span>
     </div>
@@ -1980,6 +1996,7 @@ function clearNodeForm() {
   document.getElementById('f-sharedDeviceIdentity').checked = false;
   syncImpersonateProfileState();
   document.getElementById('f-directExternal').checked = false;
+  document.getElementById('f-egressProxy').checked = false;
   document.getElementById('f-renewDays').value = '0';
   document.getElementById('f-remindBeforeDays').value = '3';
   document.getElementById('f-keepaliveAt').value = '03:00';
@@ -1996,6 +2013,7 @@ function fillNodeForm(n) {
   document.getElementById('f-sharedDeviceIdentity').checked = !!n.sharedDeviceIdentity;
   syncImpersonateProfileState();
   document.getElementById('f-directExternal').checked = !!n.directExternal;
+  document.getElementById('f-egressProxy').checked = !!n.egressProxy;
   document.getElementById('f-renewDays').value = n.renewDays || '0';
   document.getElementById('f-remindBeforeDays').value = n.remindBeforeDays || '3';
   document.getElementById('f-keepaliveAt').value = n.keepaliveAt || '03:00';
@@ -2012,6 +2030,7 @@ function getNodeFormData() {
     impersonateProfile: normalizeImpersonateProfile(g('impersonateProfile')),
     sharedDeviceIdentity: document.getElementById('f-sharedDeviceIdentity').checked,
     directExternal: document.getElementById('f-directExternal').checked,
+    egressProxy: document.getElementById('f-egressProxy').checked,
     renewDays: parseInt(g('renewDays') || '0'),
     remindBeforeDays: parseInt(g('remindBeforeDays') || '0'),
     keepaliveAt: g('keepaliveAt'),
@@ -2591,6 +2610,7 @@ async function openConfigModal() {
   document.getElementById('cfg-corsAllowOrigin').value = formatCORSAllowOrigin(c.corsAllowOrigin);
   document.getElementById('cfg-externalAllowHosts').value = formatExternalAllowHosts(c.externalAllowHosts);
   document.getElementById('cfg-externalAllowAny').checked = !!c.externalAllowAny;
+  document.getElementById('cfg-egressProxyUrl').value = c.egressProxyUrl || '';
   document.getElementById('cfg-trustProxy').checked = c.trustProxy !== false;
   document.getElementById('cfg-trafficCaptureEnabled').checked = !!c.trafficCaptureEnabled;
   document.getElementById('cfg-trafficCaptureFile').value = c.trafficCaptureFile || './data/traffic-captures.jsonl';
@@ -2760,6 +2780,7 @@ async function saveConfig() {
     corsAllowOrigin: document.getElementById('cfg-corsAllowOrigin').value.trim(),
     externalAllowHosts: document.getElementById('cfg-externalAllowHosts').value.trim(),
     externalAllowAny: document.getElementById('cfg-externalAllowAny').checked,
+    egressProxyUrl: document.getElementById('cfg-egressProxyUrl').value.trim(),
     trustProxy: document.getElementById('cfg-trustProxy').checked,
     trafficCaptureEnabled: document.getElementById('cfg-trafficCaptureEnabled').checked,
     trafficCaptureFile: document.getElementById('cfg-trafficCaptureFile').value.trim(),

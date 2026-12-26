@@ -21,6 +21,7 @@ type Node struct {
 	Note                 string `json:"note"`
 	DisplayName          string `json:"displayName"`
 	DirectExternal       bool   `json:"directExternal"`
+	EgressProxy          bool   `json:"egressProxy"`
 	RenewDays            int    `json:"renewDays"`
 	RemindBeforeDays     int    `json:"remindBeforeDays"`
 	KeepaliveAt          string `json:"keepaliveAt"`
@@ -52,6 +53,7 @@ type SystemConfig struct {
 	CORSAllowOrigin             string `json:"corsAllowOrigin"`
 	ExternalAllowHosts          string `json:"externalAllowHosts"`
 	ExternalAllowAny            bool   `json:"externalAllowAny"`
+	EgressProxyURL              string `json:"egressProxyUrl"`
 	TrustProxy                  bool   `json:"trustProxy"`
 	ImageProxyLimitEnabled      bool   `json:"imageProxyLimitEnabled"`
 	ImageProxyMaxConcurrent     int    `json:"imageProxyMaxConcurrent"`
@@ -130,6 +132,7 @@ type packedNode struct {
 	Note                 string `json:"n,omitempty"`
 	DisplayName          string `json:"d,omitempty"`
 	DirectExternal       int    `json:"de,omitempty"`
+	EgressProxy          int    `json:"ep,omitempty"`
 	RenewDays            int    `json:"xd,omitempty"`
 	RemindBeforeDays     int    `json:"xb,omitempty"`
 	KeepaliveAt          string `json:"xh,omitempty"`
@@ -158,6 +161,9 @@ func PackNode(node Node) (string, error) {
 	}
 	if node.DirectExternal {
 		p.DirectExternal = 1
+	}
+	if node.EgressProxy {
+		p.EgressProxy = 1
 	}
 	if node.KeepaliveMaxPerDay != 0 && node.KeepaliveMaxPerDay != 1 {
 		p.KeepaliveMaxPerDay = node.KeepaliveMaxPerDay
@@ -195,6 +201,7 @@ func UnpackNode(name, packed string) (Node, bool) {
 		Note:                 p.Note,
 		DisplayName:          p.DisplayName,
 		DirectExternal:       p.DirectExternal != 0,
+		EgressProxy:          p.EgressProxy != 0,
 		RenewDays:            p.RenewDays,
 		RemindBeforeDays:     p.RemindBeforeDays,
 		KeepaliveAt:          p.KeepaliveAt,

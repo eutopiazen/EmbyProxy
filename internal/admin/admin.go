@@ -1321,6 +1321,14 @@ func (h *Handler) configSet(ctx context.Context, body map[string]any) map[string
 	if errText != "" {
 		return fail(errText)
 	}
+	egressProxyURLInput := current.EgressProxyURL
+	if _, ok := cfgMap["egressProxyUrl"]; ok {
+		egressProxyURLInput = asString(cfgMap["egressProxyUrl"])
+	}
+	egressProxyURL, errText := normalizeEgressProxyURL(egressProxyURLInput)
+	if errText != "" {
+		return fail(errText)
+	}
 	trafficCaptureFileInput := current.TrafficCaptureFile
 	if _, ok := cfgMap["trafficCaptureFile"]; ok {
 		trafficCaptureFileInput = asString(cfgMap["trafficCaptureFile"])
@@ -1376,6 +1384,7 @@ func (h *Handler) configSet(ctx context.Context, body map[string]any) map[string
 		CORSAllowOrigin:             corsAllowOrigin,
 		ExternalAllowHosts:          hosts,
 		ExternalAllowAny:            boolValue(cfgMap, "externalAllowAny", current.ExternalAllowAny),
+		EgressProxyURL:              egressProxyURL,
 		TrustProxy:                  boolValue(cfgMap, "trustProxy", current.TrustProxy),
 		ImageProxyLimitEnabled:      imageProxyLimitEnabled,
 		ImageProxyMaxConcurrent:     clamp(intValue(cfgMap["imageProxyMaxConcurrent"], current.ImageProxyMaxConcurrent), 1, 32),
@@ -1471,6 +1480,31 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 
 func ok() map[string]any             { return map[string]any{"ok": true} }
 func fail(msg string) map[string]any { return map[string]any{"ok": false, "error": msg} }
+
+func normalizeEgressProxyURL(value string) (string, string) {
+	raw := strings.TrimSpace(value)
+	if raw == "" {
+		return "", ""
+	}
+	if len(raw) > 2048 {
+		return "", "出口代理地址过长"
+	}
+	if strings.ContainsAny(raw, "\r\n\t ") {
+		return "", "出口代理地址不能包含空白字符"
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "", "出口代理地址格式不合法"
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", "出口代理仅支持 HTTP/HTTPS 代理地址"
+	}
+	if u.Path != "" && u.Path != "/" || u.RawQuery != "" || u.Fragment != "" {
+		return "", "出口代理地址不能包含路径、查询参数或片段"
+	}
+	return u.String(), ""
+}
 
 func normalizeCORSAllowOrigin(value string) (string, string) {
 	items := strings.FieldsFunc(value, func(r rune) bool {

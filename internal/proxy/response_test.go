@@ -1694,13 +1694,18 @@ func TestDialWebSocketTimesOutWaitingForUpgradeResponse(t *testing.T) {
 }
 
 func TestRawHTTPClientUsesProtectedDirectDialer(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://env-proxy.invalid:8080")
 	client := newRawHTTPClient()
 	transport, ok := client.Transport.(*http.Transport)
 	if !ok {
 		t.Fatalf("Transport type = %T, want *http.Transport", client.Transport)
 	}
-	if transport.Proxy != nil {
-		t.Fatal("raw client should not use environment proxies")
+	if transport.Proxy == nil {
+		t.Fatal("raw client should expose the explicit per-request egress proxy hook")
+	}
+	plainReq, _ := http.NewRequest(http.MethodGet, "http://example.com/", nil)
+	if proxy, err := transport.Proxy(plainReq); err != nil || proxy != nil {
+		t.Fatalf("raw client inherited an environment proxy: %v, %v", proxy, err)
 	}
 	if _, err := transport.DialContext(context.Background(), "tcp", "127.0.0.1:80"); err == nil {
 		t.Fatal("raw client dialer allowed loopback address")

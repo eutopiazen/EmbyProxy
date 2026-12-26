@@ -83,6 +83,7 @@ func ValidateNodeInput(input map[string]any) Result {
 		Note:                 truncate(strings.TrimSpace(asString(input["note"])), 64),
 		DisplayName:          truncate(regexp.MustCompile(`\s+`).ReplaceAllString(strings.TrimSpace(asString(input["displayName"])), " "), 32),
 		DirectExternal:       ToBool(input["directExternal"]),
+		EgressProxy:          ToBool(input["egressProxy"]),
 		RenewDays:            renewDays,
 		RemindBeforeDays:     remindBeforeDays,
 		KeepaliveAt:          keepaliveAt,

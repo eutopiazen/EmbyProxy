@@ -206,7 +206,7 @@ func newProxyTransport(protectRaw bool) *http.Transport {
 		KeepAlive: 30 * time.Second,
 	}
 	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 proxyForRequest,
 		DialContext:           dialWithIdleTimeout(dialer, proxyConnIdleTimeout),
 		DisableCompression:    true,
 		ForceAttemptHTTP2:     true,
@@ -218,7 +218,9 @@ func newProxyTransport(protectRaw bool) *http.Transport {
 		ExpectContinueTimeout: 5 * time.Second,
 	}
 	if protectRaw {
-		transport.Proxy = nil
+		// Raw/direct requests do not inherit ambient HTTP_PROXY settings, but
+		// an explicit per-node egress proxy selected for this request is used.
+		transport.Proxy = egressOnlyProxyFromRequest
 		transport.DialContext = dialPublicOnlyWithIdleTimeout(dialer, proxyConnIdleTimeout)
 	}
 	return transport
@@ -345,6 +347,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		redirect.Path += "/"
 		http.Redirect(w, r, redirect.String(), http.StatusMovedPermanently)
 		return
+	}
+	if node.EgressProxy {
+		if proxyURL := h.egressProxyURL(ctx); proxyURL != nil {
+			ctx = withEgressProxy(ctx, proxyURL)
+			r = r.WithContext(ctx)
+			capture.SetMeta(r, map[string]any{"node": parsed.Name, "secret": node.Secret, "stage": "egress-proxy", "egressProxy": proxyURL.Redacted()})
+		} else if h.log != nil {
+			h.log.Debug("proxy", "egress proxy enabled for node but not configured", map[string]any{"event": "egressProxyMissing", "node": parsed.Name})
+		}
 	}
 	env := h.proxyEnv(ctx)
 	if r.Method == http.MethodOptions {

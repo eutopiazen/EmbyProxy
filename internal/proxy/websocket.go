@@ -217,6 +217,9 @@ func (h *Handler) dialWebSocket(ctx context.Context, target *url.URL, headers ht
 }
 
 func dialWebSocketConn(ctx context.Context, target *url.URL) (net.Conn, error) {
+	if proxyURL := egressProxyFromContext(ctx); proxyURL != nil {
+		return dialWebSocketViaProxy(ctx, target, proxyURL)
+	}
 	dialer := &net.Dialer{Timeout: webSocketDialTimeout, KeepAlive: 30 * time.Second}
 	addr := target.Host
 	if !strings.Contains(addr, ":") {

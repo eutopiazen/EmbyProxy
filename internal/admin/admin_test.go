@@ -901,3 +901,32 @@ func TestStatusCheckClientMatchesMainListenerTLS(t *testing.T) {
 		t.Fatalf("TLS listener probe transport = %#v, want loopback TLS transport", client.Transport)
 	}
 }
+
+func TestNormalizeEgressProxyURL(t *testing.T) {
+	valid := map[string]string{
+		"http://proxy.example:8080":             "http://proxy.example:8080",
+		" https://user:pass@proxy.example:443 ": "https://user:pass@proxy.example:443",
+		"http://127.0.0.1:3128/":                "http://127.0.0.1:3128/",
+	}
+	for in, want := range valid {
+		if got, errText := normalizeEgressProxyURL(in); errText != "" || got != want {
+			t.Fatalf("normalizeEgressProxyURL(%q) = %q, %q; want %q", in, got, errText, want)
+		}
+	}
+	if got, errText := normalizeEgressProxyURL("   "); errText != "" || got != "" {
+		t.Fatalf("blank egress proxy = %q, %q; want empty", got, errText)
+	}
+	for _, in := range []string{
+		"socks5://proxy.example:1080",
+		"proxy.example:8080",
+		"http://proxy.example:8080/path",
+		"http://proxy.example:8080?x=1",
+		"http://proxy.example:8080/x",
+		"http://proxy example:8080",
+		"ftp://proxy.example:21",
+	} {
+		if got, errText := normalizeEgressProxyURL(in); errText == "" {
+			t.Fatalf("normalizeEgressProxyURL(%q) = %q, want error", in, got)
+		}
+	}
+}
